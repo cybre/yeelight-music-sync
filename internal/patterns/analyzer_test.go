@@ -121,6 +121,31 @@ func TestNothingHappensInSilence(t *testing.T) {
 	}
 }
 
+func TestAnIdleInputsNoiseStaysSilence(t *testing.T) {
+	// A song, then minutes of an input's hiss with nothing playing: about
+	// -75 dBFS, below the default silence level.
+	hiss := func(time.Duration) sound { return sound{level: 1e-4, bass: 1e-4, air: 1e-4} }
+	stop, total := 5*time.Second, 5*time.Minute
+	song := sections([]time.Duration{stop}, steady(0.3), hiss)
+
+	outs := play(total, song)
+	for _, m := range outs[int((stop+3*time.Second)/frame):] { // once the song's loudness has faded
+		require.False(t, m.out.Audible || m.out.NewMusic, "at %v", m.at)
+		require.Less(t, m.out.Loudness, 0.05, "at %v", m.at)
+	}
+
+	// With the silence level below the hiss, the hiss is taken for quiet
+	// music once the song is forgotten: what the setting is there to stop.
+	lower := options(func(o *Options) { o.SilenceDB = -100 })
+	assert.True(t, last(play(total, song, lower)).Audible)
+}
+
+func TestQuietMusicAboveTheSilenceLevelIsHeard(t *testing.T) {
+	outs := play(5*time.Second, steady(0.003)) // about -50 dBFS
+	assert.True(t, last(outs).Audible)
+	assert.Greater(t, last(outs).Loudness, 0.9, "measured against itself, not the silence level")
+}
+
 func TestKicksBetweenTheBeatsAreOffBeat(t *testing.T) {
 	// Once the groove is established, an extra kick lands halfway between
 	// two beats every other bar.

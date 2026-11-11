@@ -159,7 +159,7 @@ func runStrip(ctx context.Context, logger *slog.Logger, bulbAddr string, wb *wor
 	if len(bulbs) > 1 {
 		logger.Info("several lights found; using the first (choose with --bulb)", slog.String("using", bulb.Addr().String()))
 	}
-	return strip.Run(ctx, logger, bulb, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
+	return strip.Run(ctx, logger, bulb, nil, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
 		sender := controller.NewSender(music, logger)
 		wb.SetStrip(sender)
 		defer wb.SetStrip(nil)

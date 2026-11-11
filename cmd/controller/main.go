@@ -108,7 +108,7 @@ func runController(ctx context.Context, cfg runtimeOptions) error {
 		return followMusic(gctx, logger, ledCtrl, loopCfg)
 	})
 	g.Go(func() error {
-		err := strip.Run(gctx, logger, loopCfg.Bulb, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
+		err := strip.Run(gctx, logger, loopCfg.Bulb, ledCtrl, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
 			return streamToLight(ctx, logger, ledCtrl, loopCfg.Bulb, music)
 		})
 		if err == nil {

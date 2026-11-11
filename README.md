@@ -52,6 +52,7 @@ go build -o yeelight-controller ./cmd/controller
 | `--colour` | How far chords, melody and snares move the hue within a section, from `0` to `2`. Default `1` |
 | `--beat-colour` | How far each kick on the beat steps the hue, from `0` (off) to `2`. Default `1` |
 | `--max-rate` | Cap on colour updates per second; flashes skip it. Default `0`: no cap |
+| `--silence-db` | Input below this level, in dBFS, is silence however long it lasts. Set it above the input's noise with nothing playing. Default `-70` |
 | `--tuning` | Load settings saved by the workbench (see [Recording and tuning](#recording-and-tuning)); flags override it |
 | `--record` | Record the audio input to a file instead of driving the light |
 | `--visualize` | Show the terminal visualiser |
@@ -65,6 +66,7 @@ With `--visualize` the UI takes over the terminal: logs go to stderr, and only w
 ## Behaviour Notes
 
 - The controller turns the bulb on if it is off, and off again on exit.
+- When nothing has played for 15 seconds (and from the start, until something plays), it turns the light off and closes the connection, so nothing is sent to the bulb at all: no colours, keep-alives or status checks. When music plays again it reconnects and turns the light on, which takes about half a second. What counts as nothing playing is set by `--silence-db`.
 - Music mode is required: if the bulb doesn't support it, or never connects back to the controller, the program exits with an error.
 - The light can take about 50 commands a second (measured on a Light Strip Pro). So a colour is sent only when it has visibly changed and the light has taken in the ones before it; a colour that has to wait is replaced by any newer one.
 - The controller keeps the light's Wi-Fi awake with a small filler packet every 20 ms and a keep-alive during quiet passages. Without them commands arrive up to 180 ms late.
@@ -120,5 +122,6 @@ Replays run the whole pipeline from the audio, so they reflect any change to the
 - **Flashes stop or lag for a few seconds** - Usually a weak Wi-Fi link to the bulb; moving the bulb or the router closer helps, and the controller recovers on its own. In the `--debug` log, a high `rtt_ms` or a climbing `held` count means the link is slow, and `strip not answering` means the bulb itself stopped responding.
 - **Too sudden or too soft** - Raise `--softness` to make flashes swell and fade, and `--glide` to make colours drift.
 - **Too much or too little going on** - `--punch` scales the flashes (`0.5` for a calmer light) and `--colour` how far the hue wanders. In the workbench, **Section change** sets how readily the colour changes with the music.
+- **The light comes on with nothing playing** - The input's noise is above `--silence-db`. An analogue input such as a USB audio interface hisses or hums even when idle: set `--silence-db` about 10 dB above the level it reads with nothing playing, and below the quietest music. (A Behringer UCA222 idles at about -84 dBFS, so the default `-70` suits it.)
 
 Enjoy the light show! 🎶💡

@@ -27,7 +27,19 @@ type LEDController struct {
 	mapper    lightMapper
 	last      LightState
 	lastMusic patterns.Output
+
+	// heardAt is when the music was last audible (Unix nanoseconds; zero
+	// until something is, so the controller starts idle); heard is signalled
+	// whenever it is. See Idle.
+	heardAt   atomic.Int64
+	heard     chan struct{}
+	idleAfter time.Duration
 }
+
+// IdleAfter is how long nothing must have played before the controller is
+// idle: the light can be turned off and left alone until music plays again.
+// It is well beyond the gap between two songs.
+const IdleAfter = 15 * time.Second
 
 // Options tunes how the light reacts.
 type Options struct {
@@ -63,11 +75,51 @@ func DefaultOptions() Options {
 // Stream runs.
 func NewLEDController(logger *slog.Logger, viz *ui.Visualizer, opts Options) *LEDController {
 	return &LEDController{
-		maxRate: opts.MaxRate,
-		mapper:  newLightMapper(opts),
-		logger:  logger,
-		viz:     viz,
+		maxRate:   opts.MaxRate,
+		mapper:    newLightMapper(opts),
+		logger:    logger,
+		viz:       viz,
+		heard:     make(chan struct{}, 1),
+		idleAfter: IdleAfter,
 	}
+}
+
+// Idle reports whether nothing has played for IdleAfter (or since the
+// controller started). Safe to call from any goroutine.
+func (c *LEDController) Idle() bool {
+	return c.untilIdle() <= 0
+}
+
+// untilIdle is how long is left before the controller is idle, if nothing
+// plays in the meantime.
+func (c *LEDController) untilIdle() time.Duration {
+	return c.idleAfter - time.Since(time.Unix(0, c.heardAt.Load()))
+}
+
+// WaitForIdle blocks while something is playing, until the controller is
+// idle. It reports false if ctx ended first. Safe to call from any goroutine.
+func (c *LEDController) WaitForIdle(ctx context.Context) bool {
+	for left := c.untilIdle(); left > 0; left = c.untilIdle() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(left):
+		}
+	}
+	return true
+}
+
+// WaitForSound blocks while the controller is idle, until something plays.
+// It reports false if ctx ended first. Safe to call from any goroutine.
+func (c *LEDController) WaitForSound(ctx context.Context) bool {
+	for c.Idle() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.heard:
+		}
+	}
+	return true
 }
 
 // Stream sends the controller's colours to sink (the bulb's music-mode
@@ -124,6 +176,13 @@ func (c *LEDController) Run(ctx context.Context, in <-chan dsp.Features, analyze
 func (c *LEDController) apply(features dsp.Features, music patterns.Output) {
 	c.last = c.mapper.step(features, music)
 	c.lastMusic = music
+	if music.Audible {
+		c.heardAt.Store(time.Now().UnixNano())
+		select {
+		case c.heard <- struct{}{}:
+		default:
+		}
+	}
 
 	switch {
 	case music.Drop > 0:

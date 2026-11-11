@@ -5,6 +5,7 @@ package strip
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -21,12 +22,39 @@ const reconnectDelay = 2 * time.Second
 // Session streams to the bulb in music mode until it returns or ctx ends.
 type Session func(ctx context.Context, music *yeelight.MusicModeBulb) error
 
+// Activity tells Run when there is something to show.
+type Activity interface {
+	// Idle reports whether nothing has played for a while.
+	Idle() bool
+	// WaitForSound blocks until something plays, and reports false if ctx
+	// ended first.
+	WaitForSound(ctx context.Context) bool
+	// WaitForIdle blocks until nothing has played for a while, and reports
+	// false if ctx ended first.
+	WaitForIdle(ctx context.Context) bool
+}
+
+// How long the light takes to fade out, in ms: when nothing is playing, and
+// at the end.
+const (
+	idleFade     = 1000
+	shutdownFade = 100
+)
+
+// errIdle ends a session when the activity has gone idle.
+var errIdle = errors.New("nothing playing")
+
 // Run connects to the bulb, turns it on and runs session in music mode until
 // ctx ends or session returns nil. If the strip is lost mid-session (it
 // occasionally drops off Wi-Fi), it reconnects and starts a new session
 // instead of returning; only the first connection has to succeed. At the end
 // it turns the bulb off.
-func Run(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, session Session) error {
+//
+// With an activity, the bulb is also turned off while it is idle (and so
+// from the start, until something plays), and the connection closed: nothing
+// at all is sent to it. The session's context ends when the activity goes
+// idle; when something plays again, Run reconnects and starts a new one.
+func Run(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, activity Activity, session Session) error {
 	logger.Info(
 		"using yeelight bulb",
 		slog.String("id", bulb.ID()),
@@ -39,25 +67,18 @@ func Run(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, session 
 	if err := bulb.Connect(ctx); err != nil {
 		return err
 	}
-	defer func() {
-		if !bulb.Connected() {
-			return
-		}
-		// Shutdown must still reach the bulb after ctx is cancelled by Ctrl-C.
-		shutdownCtx := context.WithoutCancel(ctx)
-		if err := bulb.TurnOff(shutdownCtx, yeelight.Smooth, 100); err != nil {
-			logger.Warn("failed to turn off bulb", utils.ErrAttr(err))
-		} else {
-			logger.Info("bulb turned off")
-		}
-		if err := bulb.Disconnect(); err != nil {
-			logger.Warn("failed to disconnect from bulb", utils.ErrAttr(err))
-		} else {
-			logger.Info("bulb disconnected")
-		}
-	}()
+	defer switchOff(ctx, logger, bulb, shutdownFade)
 
 	for {
+		if activity != nil && activity.Idle() {
+			// Nothing is sent to the bulb while there is nothing to show.
+			switchOff(ctx, logger, bulb, idleFade)
+			logger.Info("nothing playing; light off until music plays")
+			if !activity.WaitForSound(ctx) {
+				return nil
+			}
+			logger.Info("music playing; turning the light on")
+		}
 		if !bulb.Connected() {
 			if err := bulb.Connect(ctx); err != nil {
 				if ctx.Err() != nil {
@@ -72,7 +93,10 @@ func Run(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, session 
 			logger.Info("reconnected to the strip")
 		}
 
-		err := runSession(ctx, logger, bulb, session)
+		err := runSession(ctx, logger, bulb, activity, session)
+		if errors.Is(err, errIdle) {
+			continue // rest, or carry on if music has started again meanwhile
+		}
 		if err == nil || ctx.Err() != nil || eris.Is(err, context.Canceled) {
 			return nil // finished (e.g. visualizer closed) or stopped with Ctrl-C
 		}
@@ -84,8 +108,29 @@ func Run(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, session 
 	}
 }
 
-// runSession turns the bulb on if needed and runs session in music mode.
-func runSession(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, session Session) error {
+// switchOff fades the bulb out over fadeMs and closes the connection, if it
+// is open.
+func switchOff(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, fadeMs int) {
+	if !bulb.Connected() {
+		return
+	}
+	// It must still reach the bulb after ctx is cancelled by Ctrl-C.
+	ctx = context.WithoutCancel(ctx)
+	if err := bulb.TurnOff(ctx, yeelight.Smooth, fadeMs); err != nil {
+		logger.Warn("failed to turn off bulb", utils.ErrAttr(err))
+	} else {
+		logger.Info("bulb turned off")
+	}
+	if err := bulb.Disconnect(); err != nil {
+		logger.Warn("failed to disconnect from bulb", utils.ErrAttr(err))
+	} else {
+		logger.Info("bulb disconnected")
+	}
+}
+
+// runSession turns the bulb on if needed and runs session in music mode,
+// until it returns or activity (if any) goes idle, when it returns errIdle.
+func runSession(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, activity Activity, session Session) error {
 	if bulb.Power() != yeelight.PowerOn {
 		if err := bulb.TurnOn(ctx, yeelight.Smooth, 250); err != nil {
 			logger.Warn("failed to turn on bulb", utils.ErrAttr(err))
@@ -98,9 +143,20 @@ func runSession(ctx context.Context, logger *slog.Logger, bulb *yeelight.Bulb, s
 	return bulb.EnableMusicMode(ctx, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
 		// The session's context ends with the session, so whatever it
 		// started (a health monitor, say) stops before the next one begins.
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		return session(ctx, music)
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		if activity != nil {
+			go func() {
+				if activity.WaitForIdle(ctx) {
+					cancel(errIdle)
+				}
+			}()
+		}
+		err := session(ctx, music)
+		if context.Cause(ctx) == errIdle {
+			return errIdle
+		}
+		return err
 	})
 }
 

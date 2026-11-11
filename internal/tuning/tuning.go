@@ -28,6 +28,7 @@ type Settings struct {
 	DropCooldownS     float64 `json:"drop_cooldown_s"`
 	SectionChange     float64 `json:"section_change"`
 	SectionGapS       float64 `json:"section_gap_s"`
+	SilenceDB         float64 `json:"silence_db"`
 	Softness          float64 `json:"softness"`
 	Glide             float64 `json:"glide"`
 	Punch             float64 `json:"punch"`
@@ -50,6 +51,7 @@ func Default() Settings {
 		DropCooldownS:     a.DropCooldown.Seconds(),
 		SectionChange:     a.SectionChange,
 		SectionGapS:       a.SectionGap.Seconds(),
+		SilenceDB:         a.SilenceDB,
 		Softness:          controller.DefaultSoftness,
 		Glide:             controller.DefaultGlide,
 		Punch:             controller.DefaultPunch,
@@ -73,6 +75,7 @@ func (s Settings) Analyzer() patterns.Options {
 	o.DropCooldown = seconds(s.DropCooldownS)
 	o.SectionChange = s.SectionChange
 	o.SectionGap = seconds(s.SectionGapS)
+	o.SilenceDB = s.SilenceDB
 	return o
 }
 
@@ -114,6 +117,7 @@ var Params = []Param{
 	{"drop_ratio", "Drop ratio", "A kick is a drop when its bass is this many times anything in the two and a half beats before it: the bass coming back. Lower catches softer drops, and more false ones.", 1.5, 10, 0.25, "Drops"},
 	{"drop_context_s", "Full drop after (s)", "A drop is graded by how long the bass was away, reaching full strength at this long.", 1, 10, 0.5, "Drops"},
 	{"drop_cooldown_s", "Drop cooldown (s)", "After a drop, no other can follow for this long.", 1, 30, 1, "Drops"},
+	{"silence_db", "Silence level (dBFS)", "Input quieter than this is silence, however long it lasts: set it above the input's noise with nothing playing and below the quietest music. Quiet passages above it are judged against the music around them.", -100, -30, 1, "Input"},
 }
 
 // Load reads settings from path. Settings missing from the file keep their

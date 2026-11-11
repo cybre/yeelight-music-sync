@@ -44,6 +44,12 @@ type Options struct {
 	SectionChange float64
 	// SectionGap is the shortest time between two section changes.
 	SectionGap time.Duration
+
+	// SilenceDB is the level, in dB below full scale, under which the input
+	// is silence whatever came before: the noise of an input with nothing
+	// playing. It should sit between that noise and the quietest music.
+	// Music above it is judged against the music around it as usual.
+	SilenceDB float64
 }
 
 // Output describes what the music is doing in one frame.
@@ -119,7 +125,7 @@ const (
 	loudnessRange  = 30.0
 	referenceRise  = time.Second
 	referenceDecay = 60 * time.Second
-	referenceFloor = 5e-4 // about -66 dBFS: below this the input is noise
+	referenceFloor = 5e-4 // about -66 dBFS: the lowest the reference falls (what is noise: Options.SilenceDB)
 	silenceLevel   = 0.05 // loudness below this is silence
 
 	loudnessSmoothing = 400 * time.Millisecond
@@ -189,6 +195,7 @@ type Analyzer struct {
 	slow      float64 // level averaged over loudnessSmoothing
 	envelope  float64 // level with instant attack and levelRelease
 	reference float64
+	silence   float64 // Options.SilenceDB as a level
 	silentFor time.Duration
 	settling  time.Duration // time left of settleTime
 
@@ -231,6 +238,7 @@ func DefaultOptions() Options {
 		DropCooldown:    4 * time.Second,
 		SectionChange:   1,
 		SectionGap:      6 * time.Second,
+		SilenceDB:       -70,
 	}
 }
 
@@ -256,6 +264,7 @@ func NewAnalyzer(opts Options) *Analyzer {
 		snareRate: dsp.Rate{Window: 2 * time.Second},
 		hatRate:   dsp.Rate{Window: 2 * time.Second},
 		reference: referenceFloor,
+		silence:   math.Pow(10, opts.SilenceDB/20),
 		silentFor: songGap, // the first sound is new music
 		tempo:     tempoTracker{phraseBeats: opts.PhraseBeats},
 		sect:      sectionTracker{threshold: opts.SectionChange, gap: opts.SectionGap},
@@ -274,6 +283,12 @@ func (a *Analyzer) Process(f dsp.Features) Output {
 		level += kWeights[r] * l * l
 	}
 	level = math.Sqrt(level)
+	// An idle input's noise is no sound at all. Without this, once the
+	// reference has fallen to its floor in a long silence, the noise would
+	// be measured against it and taken for quiet music.
+	if level < a.silence {
+		level = 0
+	}
 	// Silence is judged frame by frame, so that its length is known exactly;
 	// music after a long one is measured afresh.
 	switch quiet := loudnessOf(level, a.reference) < silenceLevel; {

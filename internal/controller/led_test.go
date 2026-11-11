@@ -48,6 +48,73 @@ func startStream(t *testing.T, c *LEDController, sink ColorSink) (stop func()) {
 	return stop
 }
 
+func TestWaitForIdle(t *testing.T) {
+	c := NewLEDController(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, DefaultOptions())
+	c.idleAfter = 200 * time.Millisecond
+	require.True(t, c.Idle(), "idle until something is heard")
+	require.True(t, c.WaitForIdle(context.Background()))
+
+	c.apply(tick, playing(0.9))
+	require.False(t, c.Idle())
+	idle := make(chan bool, 1)
+	go func() { idle <- c.WaitForIdle(context.Background()) }()
+
+	// Music for longer than idleAfter: the wait goes on.
+	for end := time.Now().Add(400 * time.Millisecond); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		c.apply(tick, playing(0.9))
+	}
+	assert.False(t, c.Idle())
+	select {
+	case <-idle:
+		t.Fatal("idle while music played")
+	default:
+	}
+
+	// Then silence: it ends once idleAfter has passed, and not before.
+	silent := time.Now()
+	c.apply(tick, patterns.Output{})
+	select {
+	case ok := <-idle:
+		assert.True(t, ok)
+		assert.GreaterOrEqual(t, time.Since(silent), 150*time.Millisecond)
+	case <-time.After(time.Second):
+		t.Fatal("never idle with nothing playing")
+	}
+	assert.True(t, c.Idle())
+
+	// While music plays, a cancelled wait gives up.
+	c.apply(tick, playing(0.9))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.False(t, c.WaitForIdle(ctx))
+}
+
+func TestWaitForSound(t *testing.T) {
+	c := NewLEDController(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, DefaultOptions())
+	woke := make(chan bool, 1)
+	go func() { woke <- c.WaitForSound(context.Background()) }()
+
+	c.apply(tick, patterns.Output{}) // silence doesn't wake it
+	select {
+	case <-woke:
+		t.Fatal("woke without music")
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.apply(tick, playing(0.5))
+	select {
+	case ok := <-woke:
+		assert.True(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("music didn't wake it")
+	}
+
+	// Once idle again, a cancelled wait gives up.
+	c.heardAt.Store(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.False(t, c.WaitForSound(ctx))
+}
+
 // The controller follows the music whether or not the light is there (it
 // drops off Wi-Fi now and then): colours go to the connection of the
 // moment, and to none while there is none.
