@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"math/rand"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -17,7 +17,9 @@ import (
 	"github.com/cybre/yeelight-music-sync/internal/controller"
 	"github.com/cybre/yeelight-music-sync/internal/dsp"
 	"github.com/cybre/yeelight-music-sync/internal/patterns"
+	"github.com/cybre/yeelight-music-sync/internal/strip"
 	"github.com/cybre/yeelight-music-sync/internal/ui"
+	"github.com/cybre/yeelight-music-sync/internal/utils"
 	"github.com/cybre/yeelight-music-sync/internal/yeelight"
 )
 
@@ -29,9 +31,9 @@ type loopConfig struct {
 	Channels   int
 	Latency    time.Duration
 	Visualize  bool
+	Light      controller.Options
+	Analyzer   patterns.Options
 }
-
-var rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 
 func main() {
 	cfg := parseCLIFlags()
@@ -39,14 +41,27 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := runController(ctx, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
+	tuned, err := cfg.settings()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, utils.ErrString(err))
+		os.Exit(1)
+	}
+	cfg.tuned = tuned
+
+	run := runController
+	if cfg.record != "" {
+		run = runRecording
+	}
+	if err := run(ctx, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, utils.ErrString(err))
 		os.Exit(1)
 	}
 }
 
 func runController(ctx context.Context, cfg runtimeOptions) error {
-	bulbs, err := resolveBulbs(ctx, cfg)
+	logger := setupLogger(cfg.debug, cfg.visualize)
+
+	bulbs, err := strip.Resolve(ctx, cfg.bulbAddr)
 	if err != nil {
 		return err
 	}
@@ -56,24 +71,9 @@ func runController(ctx context.Context, cfg runtimeOptions) error {
 	}
 	defer portaudio.Terminate()
 
-	devices, err := portaudio.Devices()
-	if err != nil {
-		return eris.Wrap(err, "enumerate audio devices")
-	}
-
-	defaultDevice, err := portaudio.DefaultInputDevice()
-	if err != nil {
-		return eris.Wrap(err, "resolve default audio input device")
-	}
-
-	logger := setupLogger(cfg.debug, cfg.visualize)
-
-	bulb, device, err := selectBulbAndDevice(bulbs, devices, defaultDevice.Index, cfg)
+	bulb, device, err := selectBulbAndDevice(bulbs, cfg)
 	if err != nil {
 		return eris.Wrap(err, "select bulb/device")
-	}
-	if device.MaxInputChannels < 1 {
-		return eris.Errorf("device %s has no input channels; select a loopback/monitor device", device.Name)
 	}
 
 	loopCfg := buildLoopConfig(bulb, device, cfg)
@@ -86,8 +86,38 @@ func runController(ctx context.Context, cfg runtimeOptions) error {
 		)
 	}
 
-	if err := run(ctx, logger, loopCfg); err != nil && !eris.Is(err, context.Canceled) {
-		logger.Error("audio reactive loop failed", slog.Any("error", err))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var viz *ui.Visualizer
+	if loopCfg.Visualize {
+		viz = ui.NewVisualizer(cancel)
+		defer viz.Close()
+	}
+	ledCtrl := controller.NewLEDController(logger, viz, loopCfg.Light)
+
+	// The music is followed for as long as the controller runs, and the
+	// colours go to the light whenever it is connected: when the strip drops
+	// off Wi-Fi and comes back, the tempo, phrase and section carry on from
+	// where the song is, not from scratch.
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		if viz != nil {
+			defer viz.Close() // the terminal is back before the light's shutdown is logged
+		}
+		return followMusic(gctx, logger, ledCtrl, loopCfg)
+	})
+	g.Go(func() error {
+		err := strip.Run(gctx, logger, loopCfg.Bulb, func(ctx context.Context, music *yeelight.MusicModeBulb) error {
+			return streamToLight(ctx, logger, ledCtrl, loopCfg.Bulb, music)
+		})
+		if err == nil {
+			cancel() // done with the light: nothing left to follow the music for
+		}
+		return err // an error stops the group, and is the one reported
+	})
+	if err := g.Wait(); err != nil && !eris.Is(err, context.Canceled) {
+		logger.Error("audio reactive loop failed", utils.ErrAttr(err))
 		return err
 	}
 
@@ -113,91 +143,33 @@ func setupLogger(debug, visualize bool) *slog.Logger {
 	return logger
 }
 
-func run(ctx context.Context, logger *slog.Logger, cfg loopConfig) error {
-	logger.Info(
-		"using yeelight bulb",
-		slog.String("id", cfg.Bulb.ID()),
-		slog.String("name", cfg.Bulb.Name()),
-		slog.String("model", cfg.Bulb.Model()),
-		slog.String("firmware_version", cfg.Bulb.FirmwareVersion()),
-	)
-
-	if err := cfg.Bulb.Connect(ctx); err != nil {
-		return err
-	}
-	defer func(ctx context.Context) {
-		if err := cfg.Bulb.TurnOff(ctx, yeelight.Smooth, 100); err != nil {
-			logger.Warn("failed to turn off bulb", slog.Any("error", err))
-		} else {
-			logger.Info("bulb turned off")
-		}
-		time.Sleep(500 * time.Millisecond)
-		if err := cfg.Bulb.Disconnect(); err != nil {
-			logger.Warn("faield to disconnect from bulb", slog.Any("error", err))
-		} else {
-			logger.Info("bulb disconnected")
-		}
-	}(context.WithoutCancel(ctx))
-
-	if cfg.Bulb.Power() != yeelight.PowerOn {
-		if err := cfg.Bulb.TurnOn(ctx, yeelight.Smooth, 250); err != nil {
-			logger.Warn("failed to turn on bulb", slog.Any("error", err))
-		} else {
-			logger.Info("bulb turned on")
-		}
-	}
-
-	musicPort := randomMusicModePort()
-	logger.Info("starting music mode", slog.Int("port", int(musicPort)))
-	if err := cfg.Bulb.EnableMusicMode(ctx, musicPort, func(loopCtx context.Context, musicBulb *yeelight.MusicModeBulb) error {
-		return runReactiveLoop(loopCtx, logger, musicBulb, cfg)
-	}); err != nil {
-		if eris.Is(err, context.Canceled) {
-			return nil
-		}
-		return err
-	}
-
-	return nil
+// streamToLight sends the controller's colours over one music-mode
+// connection, until ctx ends or the light is lost.
+func streamToLight(ctx context.Context, logger *slog.Logger, ledCtrl *controller.LEDController, bulb *yeelight.Bulb, music *yeelight.MusicModeBulb) error {
+	g, gctx := errgroup.WithContext(ctx)
+	// In the group, so it has stopped (no query in flight) before the caller
+	// may disconnect the bulb.
+	g.Go(func() error {
+		strip.MonitorHealth(gctx, logger, bulb, ledCtrl.SetBackoff)
+		return nil
+	})
+	g.Go(func() error {
+		return ledCtrl.Stream(gctx, music)
+	})
+	return g.Wait()
 }
 
-func resolveBulbs(ctx context.Context, cfg runtimeOptions) ([]*yeelight.Bulb, error) {
-	if cfg.bulbAddr != "" {
-		bulb, err := yeelight.NewBulbFromAddress(cfg.bulbAddr)
-		if err != nil {
-			return nil, eris.Wrap(err, "parse bulb address")
-		}
-		return []*yeelight.Bulb{bulb}, nil
-	}
+// followMusic captures audio and analyses it, handing what the music is
+// doing to ledCtrl, until ctx ends or capture fails.
+func followMusic(ctx context.Context, logger *slog.Logger, ledCtrl *controller.LEDController, cfg loopConfig) error {
+	// Short queues: if a stage falls behind, old audio is dropped rather than
+	// queued, so the light never lags behind the music.
+	frameCh := make(chan audioFrame, frameQueue)
+	featuresCh := make(chan dsp.Features, 2)
+	analyzer := dsp.NewAnalyzer(cfg.SampleRate, cfg.FrameSize)
+	patternAnalyzer := patterns.NewAnalyzer(cfg.Analyzer)
 
-	bulbs, err := yeelight.Discover(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(bulbs) == 0 {
-		return nil, eris.New("no bulbs available")
-	}
-	return bulbs, nil
-}
-
-func runReactiveLoop(ctx context.Context, logger *slog.Logger, bulb *yeelight.MusicModeBulb, cfg loopConfig) error {
-	loopCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	frameCh := make(chan []float32, 32)
-	featuresCh := make(chan dsp.Features, 32)
-	analyzer := dsp.NewAnalyzer(cfg.SampleRate, cfg.FrameSize, dsp.DefaultBands())
-	patternAnalyzer := patterns.NewAnalyzer(patterns.Options{})
-
-	var viz *ui.Visualizer
-	if cfg.Visualize {
-		viz = ui.NewVisualizer(cancel)
-		defer viz.Close()
-	}
-
-	ledCtrl := controller.NewLEDController(bulb, logger, viz)
-
-	g, gctx := errgroup.WithContext(loopCtx)
+	g, gctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
 		defer close(frameCh)
@@ -215,8 +187,8 @@ func runReactiveLoop(ctx context.Context, logger *slog.Logger, bulb *yeelight.Mu
 				if !ok {
 					return nil
 				}
-				mono = dsp.ToMono(frame, cfg.Channels, mono)
-				features := analyzer.Process(mono, time.Now())
+				mono = dsp.ToMono(frame.samples, cfg.Channels, mono)
+				features := analyzer.Process(mono, frame.captured)
 				select {
 				case featuresCh <- features:
 				case <-gctx.Done():
@@ -230,17 +202,26 @@ func runReactiveLoop(ctx context.Context, logger *slog.Logger, bulb *yeelight.Mu
 		return ledCtrl.Run(gctx, featuresCh, patternAnalyzer)
 	})
 
-	if err := g.Wait(); err != nil {
-		if eris.Is(err, context.Canceled) {
-			return nil
-		}
-		return err
-	}
-
-	return nil
+	return g.Wait()
 }
 
-func captureAudio(ctx context.Context, logger *slog.Logger, out chan []float32, cfg loopConfig) error {
+// audioFrame is one block of interleaved samples and the time it arrived.
+type audioFrame struct {
+	samples  []float32
+	captured time.Time
+	seq      int64 // numbers the blocks as captured, so drops downstream are known
+}
+
+const (
+	// frameQueue is how many captured blocks may wait for analysis.
+	frameQueue = 4
+	// frameBuffers is the number of reusable sample buffers. A buffer can be
+	// queued (frameQueue), being analysed (1) or being filled (1); the rest is
+	// slack so a buffer is never refilled while still in use.
+	frameBuffers = frameQueue + 4
+)
+
+func captureAudio(ctx context.Context, logger *slog.Logger, out chan audioFrame, cfg loopConfig) error {
 	if cfg.Device == nil {
 		return eris.New("audio device is not specified")
 	}
@@ -264,21 +245,28 @@ func captureAudio(ctx context.Context, logger *slog.Logger, out chan []float32, 
 		params.Input.Latency = cfg.Latency
 	}
 
+	// Buffers are reused round-robin, so the realtime callback does not allocate.
+	var (
+		buffers [frameBuffers][]float32
+		next    int
+		seq     int64
+		dropped atomic.Int64
+	)
 	stream, err := portaudio.OpenStream(params, func(in []float32) {
-		frame := make([]float32, len(in))
-		copy(frame, in)
-
-		select {
-		case out <- frame:
-		default:
-			select {
-			case <-out:
-			default:
-			}
-			select {
-			case out <- frame:
-			default:
-			}
+		captured := time.Now()
+		buf := buffers[next]
+		if cap(buf) < len(in) {
+			buf = make([]float32, len(in))
+			buffers[next] = buf
+		}
+		buf = buf[:len(in)]
+		copy(buf, in)
+		next = (next + 1) % frameBuffers
+		// If analysis is behind, drop the oldest block to keep up.
+		frame := audioFrame{samples: buf, captured: captured, seq: seq}
+		seq++
+		if n := utils.SendNewest(out, frame); n > 0 {
+			dropped.Add(int64(n))
 		}
 	})
 	if err != nil {
@@ -291,12 +279,16 @@ func captureAudio(ctx context.Context, logger *slog.Logger, out chan []float32, 
 	}
 	defer stream.Stop()
 
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-func randomMusicModePort() uint16 {
-	const base = 55000
-	const span = 5000
-	return uint16(base + rng.Intn(span))
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if n := dropped.Swap(0); n > 0 {
+				logger.Warn("audio analysis fell behind; dropped blocks", slog.Int64("count", n))
+			}
+		}
+	}
 }

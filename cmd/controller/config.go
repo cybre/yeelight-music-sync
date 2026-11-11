@@ -10,78 +10,65 @@ import (
 	"github.com/cybre/yeelight-music-sync/internal/yeelight"
 )
 
-func selectBulbAndDevice(
-	bulbs []*yeelight.Bulb,
-	devices []*portaudio.DeviceInfo,
-	defaultDeviceIndex int,
-	opts runtimeOptions,
-) (*yeelight.Bulb, *portaudio.DeviceInfo, error) {
-	if len(bulbs) == 0 {
-		return nil, nil, eris.New("no bulbs available")
+// selectBulbAndDevice picks the bulb (none if bulbs is nil: recording needs
+// no light) and the audio input: those given by --bulb and --device, the
+// rest interactively, or, without a terminal, the first bulb and the
+// default input.
+func selectBulbAndDevice(bulbs []*yeelight.Bulb, opts runtimeOptions) (*yeelight.Bulb, *portaudio.DeviceInfo, error) {
+	devices, err := portaudio.Devices()
+	if err != nil {
+		return nil, nil, eris.Wrap(err, "enumerate audio devices")
 	}
 	if len(devices) == 0 {
 		return nil, nil, eris.New("no input devices available")
 	}
-
-	var (
-		selectedBulb   *yeelight.Bulb
-		selectedDevice *portaudio.DeviceInfo
-		deviceIndex    = -1
-	)
-
-	if opts.bulbAddr != "" {
-		selectedBulb = bulbs[0]
+	if opts.deviceIndex >= len(devices) {
+		return nil, nil, eris.Errorf("invalid device index %d", opts.deviceIndex)
 	}
-	if opts.deviceIndex >= 0 {
-		if opts.deviceIndex >= len(devices) {
-			return nil, nil, eris.Errorf("invalid device index %d", opts.deviceIndex)
+
+	needBulb := bulbs != nil && opts.bulbAddr == ""
+	needDevice := opts.deviceIndex < 0
+	bulbIndex, deviceIndex := 0, opts.deviceIndex
+	if needDevice {
+		defaultDevice, err := portaudio.DefaultInputDevice()
+		if err != nil {
+			return nil, nil, eris.Wrap(err, "resolve default audio input device")
 		}
-		selectedDevice = devices[opts.deviceIndex]
-		deviceIndex = opts.deviceIndex
+		deviceIndex = effectiveInitialDeviceIndex(-1, defaultDevice.Index, len(devices))
 	}
-
-	needBulb := selectedBulb == nil
-	needDevice := selectedDevice == nil
-
-	if !needBulb && !needDevice {
-		return selectedBulb, selectedDevice, nil
-	}
-
-	initialBulb := 0
-	initialDevice := effectiveInitialDeviceIndex(deviceIndex, defaultDeviceIndex, len(devices))
-
-	bulbOptions := buildBulbOptions(bulbs)
-	deviceOptions := buildDeviceOptions(devices)
 
 	result, err := ui.RunSetup(
-		bulbOptions,
-		deviceOptions,
+		buildBulbOptions(bulbs),
+		buildDeviceOptions(devices),
 		ui.SetupConfig{
 			RequireBulb:   needBulb,
 			RequireDevice: needDevice,
-			InitialBulb:   0,
-			InitialDevice: initialDevice,
+			InitialBulb:   bulbIndex,
+			InitialDevice: deviceIndex,
 		},
 	)
-	if err != nil {
-		if eris.Is(err, ui.ErrNoInteractiveTTY) {
-			if needBulb {
-				selectedBulb = bulbs[initialBulb]
-			}
-			if needDevice {
-				selectedDevice = devices[initialDevice]
-			}
-			return selectedBulb, selectedDevice, nil
-		}
+	switch {
+	case eris.Is(err, ui.ErrNoInteractiveTTY):
+		// Keep the initial choices.
+	case err != nil:
 		return nil, nil, err
+	default:
+		if needBulb {
+			bulbIndex = result.BulbIndex
+		}
+		if needDevice {
+			deviceIndex = result.DeviceIndex
+		}
 	}
 
-	selectedBulb = bulbs[result.BulbIndex]
-	if needDevice {
-		selectedDevice = devices[result.DeviceIndex]
+	device := devices[deviceIndex]
+	if device.MaxInputChannels < 1 {
+		return nil, nil, eris.Errorf("device %s has no input channels; select a loopback/monitor device", device.Name)
 	}
-
-	return selectedBulb, selectedDevice, nil
+	if bulbs == nil {
+		return nil, device, nil
+	}
+	return bulbs[bulbIndex], device, nil
 }
 
 func buildBulbOptions(bulbs []*yeelight.Bulb) []ui.Option {
@@ -160,6 +147,8 @@ func buildLoopConfig(bulb *yeelight.Bulb, device *portaudio.DeviceInfo, opts run
 		Channels:   sanitizeChannelCount(opts.channels, int(device.MaxInputChannels)),
 		Latency:    opts.latency,
 		Visualize:  opts.visualize,
+		Light:      opts.tuned.Light(),
+		Analyzer:   opts.tuned.Analyzer(),
 	}
 }
 

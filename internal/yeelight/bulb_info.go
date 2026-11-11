@@ -2,102 +2,106 @@ package yeelight
 
 import (
 	"net/netip"
-
-	"github.com/cybre/yeelight-music-sync/internal/utils"
-	"github.com/rotisserie/eris"
+	"slices"
+	"strings"
+	"sync"
 )
 
-var (
-	ErrPoweredOff        = eris.New("tried to execute command on a bulb that is powered off")
-	ErrBrightnessInvalid = eris.New("brightness must be between 1 and 100")
-)
-
-type ColorMode uint8
-
-const (
-	ColorModeRGB ColorMode = iota + 1
-	ColorModeTemperature
-	ColorModeHSV
-)
-
-type PowerStatus string
-
-const (
-	PowerOn  PowerStatus = "on"
-	PowerOff PowerStatus = "off"
-)
-
-type Effect string
-
-const (
-	Sudden Effect = "sudden"
-	Smooth Effect = "smooth"
-)
-
+// bulbInfo holds what is known about a light. It is written by discovery, by
+// get_prop results and by "props" notifications from the reader goroutine, and
+// read from other goroutines, so every mutable field is guarded by mu.
 type bulbInfo struct {
-	addr             netip.AddrPort
-	id               string
-	name             string
-	model            string
-	firmwareVersion  string
-	support          []string
-	power            PowerStatus
-	brightness       uint8
-	colorMode        ColorMode
-	colorTemperature uint16
-	rgb              uint
-	hue              uint16
-	saturation       uint8
+	addr netip.AddrPort // immutable
+
+	mu              sync.RWMutex
+	id              string
+	model           string
+	firmwareVersion string
+	support         []string // nil means unknown (bulb not discovered via SSDP)
+	power           PowerStatus
+	name            string
 }
 
-func (bi bulbInfo) Addr() netip.AddrPort {
-	return bi.addr
-}
+func (bi *bulbInfo) Addr() netip.AddrPort { return bi.addr }
 
-func (bi bulbInfo) ID() string {
+func (bi *bulbInfo) ID() string {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
 	return bi.id
 }
 
-func (bi bulbInfo) Name() string {
+func (bi *bulbInfo) Name() string {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
 	return bi.name
 }
 
-func (bi bulbInfo) Model() string {
+func (bi *bulbInfo) Model() string {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
 	return bi.model
 }
 
-func (bi bulbInfo) FirmwareVersion() string {
+func (bi *bulbInfo) FirmwareVersion() string {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
 	return bi.firmwareVersion
 }
 
-func (bi bulbInfo) Support() []string {
-	return bi.support
+// Support returns the methods the bulb advertised, or nil if unknown.
+func (bi *bulbInfo) Support() []string {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
+	return slices.Clone(bi.support)
 }
 
-func (bi bulbInfo) Power() PowerStatus {
+func (bi *bulbInfo) Power() PowerStatus {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
 	return bi.power
 }
 
-func (bi bulbInfo) Brightness() uint8 {
-	return bi.brightness
+// supports reports whether method is in the advertised support list. known is
+// false when the list is unknown, in which case supported is optimistically true.
+func (bi *bulbInfo) supports(method string) (supported, known bool) {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
+	if bi.support == nil {
+		return true, false
+	}
+	return slices.Contains(bi.support, method), true
 }
 
-func (bi bulbInfo) ColorMode() ColorMode {
-	return bi.colorMode
+func (bi *bulbInfo) setPower(p PowerStatus) {
+	bi.mu.Lock()
+	defer bi.mu.Unlock()
+	bi.power = p
 }
 
-func (bi bulbInfo) ColorTemperature() uint16 {
-	return bi.colorTemperature
-}
+// setProp applies one property. Discovery headers, get_prop results and
+// notifications all use the same names and (per spec) string values. Empty
+// values mean "not supported by this device" and are ignored, as are
+// properties this package does not track.
+func (bi *bulbInfo) setProp(key, value string) {
+	if value == "" {
+		return
+	}
 
-func (bi bulbInfo) RGB() (uint8, uint8, uint8) {
-	return utils.IntToRGB(bi.rgb)
-}
+	bi.mu.Lock()
+	defer bi.mu.Unlock()
 
-func (bi bulbInfo) Hue() uint16 {
-	return bi.hue
-}
-
-func (bi bulbInfo) Saturation() uint8 {
-	return bi.saturation
+	switch strings.ToLower(key) {
+	case "id":
+		bi.id = value
+	case "model":
+		bi.model = value
+	case "fw_ver":
+		bi.firmwareVersion = value
+	case "support":
+		bi.support = strings.Fields(value)
+	case "power":
+		bi.power = PowerStatus(value)
+	case "name":
+		bi.name = value
+	}
 }

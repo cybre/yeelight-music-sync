@@ -4,67 +4,94 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"github.com/cybre/yeelight-music-sync/internal/dsp"
 	"github.com/cybre/yeelight-music-sync/internal/patterns"
 	"github.com/cybre/yeelight-music-sync/internal/ui"
 	"github.com/cybre/yeelight-music-sync/internal/utils"
-	"github.com/cybre/yeelight-music-sync/internal/yeelight"
 )
 
-// LEDController drives the Yeelight music mode using analyzed audio features.
+// LEDController turns analyzed audio into the light's colours. It follows
+// the music for as long as Run runs, whether or not the light is there: what
+// it has learned of the song (tempo, phrase, section, loudness) outlives the
+// connection to the bulb, which can drop and come back (see Stream).
 type LEDController struct {
-	bulb   *yeelight.MusicModeBulb
-	logger *slog.Logger
-	viz    *ui.Visualizer
+	// writer sends to the bulb's current connection; nil while there is none.
+	writer  atomic.Pointer[latestWriter]
+	maxRate float64
+	logger  *slog.Logger
+	viz     *ui.Visualizer
 
-	hue          float64
-	saturation   float64
-	brightness   float64
-	beatPulse    float64
-	sparkleLevel float64
-
-	initialized       bool
-	lastCommand       time.Time
-	minCommandSpacing time.Duration
-	lastHue           int
-	lastSat           int
-	lastBrightness    int
-
-	satSmoother      *dsp.Smoother
-	brightSmoother   *dsp.Smoother
-	sparkleSmoother  *dsp.Smoother
-	bandSmoothers    [3]*dsp.Smoother
-	smoothedBands    [3]float64
-	centroidSmoother *dsp.Smoother
-	rolloffSmoother  *dsp.Smoother
-	centroidValue    float64
-	rolloffValue     float64
+	mapper    lightMapper
+	last      LightState
+	lastMusic patterns.Output
 }
 
-// NewLEDController constructs a controller with smoothing defaults.
-func NewLEDController(bulb *yeelight.MusicModeBulb, logger *slog.Logger, viz *ui.Visualizer) *LEDController {
-	var bandSmoothers [3]*dsp.Smoother
-	for i := range bandSmoothers {
-		bandSmoothers[i] = dsp.NewSmoother(0.14)
-	}
+// Options tunes how the light reacts.
+type Options struct {
+	// Softness is how gently the brightness moves, from 0 (flashes jump in
+	// and blink out) to 1 (they swell and fade slowly); see feelFor.
+	Softness float64
+	// Glide is how gently the colour moves, from 0 (colours cut from one to
+	// the next) to 1 (they drift slowly); see feelFor. A drop's colour
+	// always shows at once.
+	Glide float64
+	// Punch scales how deep the flashes on kicks and snares go: 0 is none
+	// (the light only follows loudness), 1 the default.
+	Punch float64
+	// Colour scales how far harmony, melody and snares move the hue from
+	// the section's home colour: 0 holds each section on one colour, 1 is
+	// the default.
+	Colour float64
+	// BeatColour scales the step of hue each kick on the beat makes (to a
+	// neighbouring shade and back on the next): 0 is none, 1 the default.
+	// With it on, snares no longer nudge the hue.
+	BeatColour float64
+	// MaxRate caps colour updates per second, except those that carry a
+	// beat (see latestWriter); <= 0 means no cap.
+	MaxRate float64
+}
 
+// DefaultOptions returns the options the controller runs with unless told otherwise.
+func DefaultOptions() Options {
+	return Options{Softness: DefaultSoftness, Glide: DefaultGlide, Punch: DefaultPunch, Colour: DefaultColour, BeatColour: DefaultBeatColour, MaxRate: DefaultMaxRate}
+}
+
+// NewLEDController constructs a controller. Its colours go to the bulb while
+// Stream runs.
+func NewLEDController(logger *slog.Logger, viz *ui.Visualizer, opts Options) *LEDController {
 	return &LEDController{
-		bulb:              bulb,
-		logger:            logger,
-		viz:               viz,
-		minCommandSpacing: 25 * time.Millisecond,
-		satSmoother:       dsp.NewSmoother(0.16),
-		brightSmoother:    dsp.NewSmoother(0.22),
-		sparkleSmoother:   dsp.NewSmoother(0.14),
-		bandSmoothers:     bandSmoothers,
-		centroidSmoother:  dsp.NewSmoother(0.12),
-		rolloffSmoother:   dsp.NewSmoother(0.1),
+		maxRate: opts.MaxRate,
+		mapper:  newLightMapper(opts),
+		logger:  logger,
+		viz:     viz,
 	}
 }
 
-// Run reacts to analyzer output and pushes updates to the bulb and visualizer.
+// Stream sends the controller's colours to sink (the bulb's music-mode
+// connection) until ctx ends or the bulb fails (see latestWriter.run). The
+// writes happen here, not in Run, so a slow one never holds up audio
+// processing. Only one Stream may run at a time.
+func (c *LEDController) Stream(ctx context.Context, sink ColorSink) error {
+	w := newLatestWriter(sink, c.logger, c.maxRate)
+	c.writer.Store(w)
+	defer c.writer.Store(nil)
+	return w.run(ctx)
+}
+
+// SetBackoff slows colour updates to a trickle while on, for when the bulb
+// has stalled; see latestWriter.setBackoff. It applies to the current
+// Stream only. Safe to call from any goroutine.
+func (c *LEDController) SetBackoff(on bool) {
+	if w := c.writer.Load(); w != nil {
+		w.setBackoff(on)
+	}
+}
+
+// Run reacts to analyzer output until ctx ends or in is closed, updating
+// the visualizer and handing each colour to the current Stream, if any.
 func (c *LEDController) Run(ctx context.Context, in <-chan dsp.Features, analyzer *patterns.Analyzer) error {
 	debugTicker := time.NewTicker(2 * time.Second)
 	defer debugTicker.Stop()
@@ -77,138 +104,71 @@ func (c *LEDController) Run(ctx context.Context, in <-chan dsp.Features, analyze
 			if !ok {
 				return nil
 			}
-			output := analyzer.Process(features.Timestamp, features)
-			if err := c.apply(ctx, features, output); err != nil {
-				return err
-			}
+			c.apply(features, analyzer.Process(features))
 		case <-debugTicker.C:
 			c.logger.Debug("audio reactive state",
-				slog.Float64("hue", c.hue),
-				slog.Float64("sat", c.saturation),
-				slog.Float64("brightness", c.brightness),
-				slog.Float64("sparkle", c.sparkleLevel))
+				slog.Float64("hue", c.last.Hue),
+				slog.Float64("sat", c.last.Saturation),
+				slog.Float64("brightness", c.last.Brightness),
+				slog.Float64("home", c.last.Home),
+				slog.Float64("loudness", c.lastMusic.Loudness),
+				slog.Float64("energy", c.lastMusic.Energy),
+				slog.Float64("harmony", c.lastMusic.Harmony),
+				slog.Float64("melody", c.lastMusic.Melody),
+				slog.Float64("build", c.lastMusic.Build),
+				slog.Float64("bpm", c.lastMusic.Tempo))
 		}
 	}
 }
 
-func (c *LEDController) apply(ctx context.Context, features dsp.Features, state patterns.Output) error {
-	if state.Beat {
-		c.beatPulse = utils.Clamp(state.BeatStrength*1.2, 0.0, 1.0)
-	} else {
-		c.beatPulse *= 0.88
-	}
-	c.sparkleLevel = c.sparkleSmoother.Step(features.BandEnergyNormalized[2])
+func (c *LEDController) apply(features dsp.Features, music patterns.Output) {
+	c.last = c.mapper.step(features, music)
+	c.lastMusic = music
 
-	for i := range c.smoothedBands {
-		c.smoothedBands[i] = c.bandSmoothers[i].Step(features.BandEnergyNormalized[i])
-	}
-	c.centroidValue = c.centroidSmoother.Step(features.SpectralCentroidNorm)
-	c.rolloffValue = c.rolloffSmoother.Step(features.SpectralRolloffNorm)
-
-	lowMidBalance := utils.SpectralBalance(c.smoothedBands[0], c.smoothedBands[1])
-	midHiBalance := utils.SpectralBalance(c.smoothedBands[1], c.smoothedBands[2])
-
-	var targetHue, targetSat, targetBright float64
-	switch state.Mode {
-	case patterns.ModeSpectrumFlow:
-		targetHue = spectrumFlowHue(c.centroidValue, c.rolloffValue, midHiBalance)
-		targetSat = spectrumFlowSaturation(c.smoothedBands[1], c.smoothedBands[2], state.Intensity)
-		targetBright = spectrumFlowBrightness(c.smoothedBands[2], state.Intensity, c.beatPulse, c.sparkleLevel)
-	default:
-		targetHue = energyPulseHue(c.smoothedBands, c.centroidValue, lowMidBalance, c.beatPulse)
-		targetSat = energyPulseSaturation(c.smoothedBands[1], c.smoothedBands[2], state, c.beatPulse, c.sparkleLevel)
-		targetBright = energyPulseBrightness(state.Intensity, c.beatPulse, c.sparkleLevel)
-	}
-
-	if !c.initialized {
-		c.hue = targetHue
-		c.saturation = targetSat
-		c.brightness = targetBright
-		c.initialized = true
-	} else {
-		c.hue = smoothHue(c.hue, targetHue, 0.22)
-		c.saturation = c.satSmoother.Step(targetSat)
-		c.brightness = c.brightSmoother.Step(targetBright)
+	switch {
+	case music.Drop > 0:
+		c.logger.Debug("drop", slog.Float64("strength", music.Drop), slog.Float64("home", c.last.Home))
+	case music.Section:
+		c.logger.Debug("section", slog.Float64("energy", music.Energy), slog.Float64("home", c.last.Home))
+	case c.last.Change:
+		c.logger.Debug("phrase", slog.Float64("bpm", music.Tempo), slog.Float64("home", c.last.Home))
 	}
 
 	if c.viz != nil {
 		c.viz.Update(ui.VisualizerFrame{
-			Hue:          c.hue,
-			Saturation:   c.saturation,
-			Brightness:   c.brightness,
-			Intensity:    state.Intensity,
-			Energy:       state.EnergyNorm,
-			Beat:         state.Beat,
-			BeatStrength: state.BeatStrength,
-			BeatPulse:    c.beatPulse,
-			Bass:         c.smoothedBands[0],
-			Mid:          c.smoothedBands[1],
-			Treble:       c.smoothedBands[2],
-			Sparkle:      c.sparkleLevel,
-			Centroid:     c.centroidValue,
-			Rolloff:      c.rolloffValue,
-			Mode:         state.Mode.String(),
+			Hue:          c.last.Hue,
+			Saturation:   c.last.Saturation,
+			Brightness:   c.last.Brightness,
+			Loudness:     music.Loudness,
+			Energy:       music.Energy,
+			Beat:         music.Beat,
+			BeatStrength: music.BeatStrength,
+			Flash:        c.last.Flash,
+			Bass:         music.Bass,
+			Snare:        c.last.Pop,
+			Sparkle:      c.last.Sparkle,
+			Harmony:      music.Harmony,
+			Melody:       music.Melody,
+			Build:        music.Build,
+			Tempo:        music.Tempo,
+			BeatInPhrase: music.BeatInPhrase,
 		})
 	}
 
-	hueInt := int(math.Round(c.hue)) % 360
-	if hueInt < 0 {
-		hueInt += 360
+	// Without a connection the colour is dropped: the next one to connect
+	// starts from the colour of that moment.
+	if w := c.writer.Load(); w != nil {
+		w.offer(commandFor(c.last, features.Timestamp))
 	}
-	satInt := utils.Clamp(int(math.Round(c.saturation)), 0, 100)
-	brightInt := utils.Clamp(int(math.Round(c.brightness)), 1, 100)
+}
 
-	if time.Since(c.lastCommand) < c.minCommandSpacing {
-		return nil
+// commandFor turns a frame of mapped output into the colour sent to the bulb.
+func commandFor(s LightState, captured time.Time) colorCommand {
+	return colorCommand{
+		hue:        uint16(int(math.Round(s.Hue)) % 360),
+		saturation: uint8(utils.Clamp(int(math.Round(s.Saturation)), 0, 100)),
+		brightness: uint8(utils.Clamp(int(math.Round(s.Brightness)), 1, 100)),
+		captured:   captured,
+		urgent:     s.Accent,
 	}
-	if hueInt == c.lastHue && satInt == c.lastSat && brightInt == c.lastBrightness {
-		return nil
-	}
-
-	if err := c.bulb.SetHSV(ctx, uint16(hueInt), uint8(satInt), uint8(brightInt), yeelight.Sudden, 0); err != nil {
-		return err
-	}
-
-	c.lastHue = hueInt
-	c.lastSat = satInt
-	c.lastBrightness = brightInt
-	c.lastCommand = time.Now()
-	return nil
-}
-
-func energyPulseHue(bands [3]float64, centroid float64, lowMidBalance float64, beatPulse float64) float64 {
-	bass := bands[0]
-	treble := bands[2]
-
-	base := 40.0 + 180.0*centroid - 100.0*bass + 60.0*treble
-	pulseShift := 20.0 * beatPulse * (0.5 - lowMidBalance)
-	return utils.Clamp(base+pulseShift, 0.0, 359.0)
-}
-
-func energyPulseSaturation(mid, treble float64, state patterns.Output, beatPulse, sparkle float64) float64 {
-	return utils.Clamp(38+42*mid+25*treble+20*beatPulse+16*state.BeatDensity+18*sparkle, 25.0, 100.0)
-}
-
-func energyPulseBrightness(intensity, beatPulse, sparkle float64) float64 {
-	base := 28 + 62*intensity
-	pulse := 32 * beatPulse
-	sparkleBoost := 26 * sparkle
-	return utils.Clamp(base+pulse+sparkleBoost, 8.0, 100.0)
-}
-
-func spectrumFlowHue(centroid, rolloff, midHiBalance float64) float64 {
-	return utils.Clamp(210*centroid+40*(rolloff-0.5)+90*(midHiBalance-0.5)+40, 0.0, 359.0)
-}
-
-func spectrumFlowSaturation(mid, treble, intensity float64) float64 {
-	return utils.Clamp(42+50*mid+18*treble+12*intensity, 28.0, 98.0)
-}
-
-func spectrumFlowBrightness(high, intensity, beatPulse, sparkle float64) float64 {
-	return utils.Clamp(34+56*intensity+22*high+12*beatPulse+20*sparkle, 10.0, 100.0)
-}
-
-func smoothHue(current, target, alpha float64) float64 {
-	delta := math.Mod(target-current+540, 360) - 180
-	return math.Mod(current+alpha*delta+360, 360)
 }

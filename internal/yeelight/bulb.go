@@ -1,412 +1,395 @@
 package yeelight
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
-	"strconv"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rotisserie/eris"
+
+	"github.com/cybre/yeelight-music-sync/internal/utils"
 )
 
-const (
-	propertyPollInterval   = 2 * time.Second
-	commandResponseTimeout = 3 * time.Second
-)
+// trackedProps are the properties fetched with get_prop after connecting.
+// Later changes arrive as "props" notifications, so no polling is needed.
+var trackedProps = []string{"power", "name"}
 
-type commandError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-func (e *commandError) Error() string {
-	return fmt.Sprintf("%s (%d)", e.Message, e.Code)
-}
-
-type commandResult struct {
-	ID     int           `json:"id"`
-	Result []string      `json:"result"`
-	Error  *commandError `json:"error"`
-}
-
-type notification struct {
-	Method string         `json:"method"`
-	Params map[string]any `json:"params"`
-}
-
+// Bulb is a light reached over its TCP control channel (spec §4). One reader
+// goroutine owns the connection's input and routes each RESULT to the caller
+// waiting on its id, so concurrent commands and late or unexpected responses
+// cannot be mismatched.
 type Bulb struct {
-	bulbBase
-	results            chan commandResult
-	musicContextCancel context.CancelFunc
+	*bulbInfo
+	timeout time.Duration
+
+	conn       net.Conn
+	readerDone chan struct{}
+	closing    atomic.Bool
+	nextID     atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[int]chan commandResult
 }
 
-func newBulb(addr netip.AddrPort) *Bulb {
-	results := make(chan commandResult)
-	return &Bulb{
-		bulbBase: bulbBase{
-			bulbInfo: &bulbInfo{
-				addr: addr,
-			},
-			commandCallback: getCommandExecutionCallback(results, commandResponseTimeout),
-		},
-		results: results,
+func newBulb(info *bulbInfo) *Bulb {
+	return &Bulb{bulbInfo: info, timeout: commandTimeout}
+}
+
+// Connect opens the control connection and reads the bulb's current state.
+func (b *Bulb) Connect(ctx context.Context) error {
+	if b.conn != nil {
+		return eris.New("bulb is already connected")
 	}
-}
 
-func (bb *Bulb) Connect(ctx context.Context) error {
-	conn, err := net.Dial("tcp", bb.Addr().String())
+	dialer := net.Dialer{Timeout: dialTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", b.Addr().String())
 	if err != nil {
-		return eris.Wrap(err, "failed to connect connect to bulb")
+		return eris.Wrapf(err, "connect to bulb %s", b.Addr())
 	}
 
-	bb.conn = conn
+	b.conn = conn
+	b.closing.Store(false)
+	b.pending = make(map[int]chan commandResult)
+	b.readerDone = make(chan struct{})
+	go b.readLoop()
 
-	bb.listen(ctx)
+	if err := b.refreshProperties(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn("failed to read bulb properties", slog.String("addr", b.Addr().String()), utils.ErrAttr(err))
+	}
 
 	return nil
 }
 
-func (bb *Bulb) EnableMusicMode(ctx context.Context, port uint16, callback func(context.Context, *MusicModeBulb) error) error {
-	localAddr := bb.conn.LocalAddr()
-	if localAddr == nil {
-		return eris.New("bulb is not connected")
+// Disconnect closes the control connection and waits for the reader to stop.
+// The bulb can be connected again afterwards. Commands must not be in flight.
+func (b *Bulb) Disconnect() error {
+	if b.conn == nil {
+		return nil
 	}
-
-	splitAddr := strings.Split(localAddr.String(), ":")
-	if len(splitAddr) != 2 {
-		return eris.New("invalid local address")
-	}
-
-	ip := splitAddr[0]
-
-	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, port))
-	if err != nil {
-		return eris.Wrap(err, "failed to start music mode listener")
-	}
-	defer ln.Close()
-
-	if _, err = bb.executeCommand(ctx, "set_music", 1, ip, port); err != nil {
-		return err
-	}
-
-	conn, err := ln.Accept()
-	if err != nil {
-		return eris.Wrap(err, "failed to accept connection from bulb")
-	}
-
-	musicContext, musicContextCancel := context.WithCancel(ctx)
-	bb.musicContextCancel = musicContextCancel
-
-	bulb := newMusicModeBulb(bb.bulbInfo, conn)
-	defer func() {
-		if bb.musicContextCancel != nil {
-			bb.musicContextCancel()
-			bb.musicContextCancel = nil
-		}
-		if err := bb.DisableMusicMode(context.Background()); err != nil {
-			slog.Error("failed to disable music mode", slog.Any("error", err))
-		} else {
-			slog.Info("music mode disabled")
-		}
-	}()
-
-	return callback(musicContext, bulb)
-}
-
-func (bb *Bulb) DisableMusicMode(ctx context.Context) error {
-	if bb.musicContextCancel != nil {
-		bb.musicContextCancel()
-		bb.musicContextCancel = nil
-	}
-
-	_, err := bb.executeCommand(ctx, "set_music", 0)
-
+	b.closing.Store(true)
+	err := b.conn.Close()
+	<-b.readerDone
+	b.conn = nil
 	return err
 }
 
-func (bb *Bulb) listen(ctx context.Context) {
-	addr := bb.Addr().String()
-
-	go bb.pollProperties(ctx, addr)
-	go bb.readMessages(ctx, addr)
+// Connected reports whether the control connection is open.
+func (b *Bulb) Connected() bool {
+	return b.conn != nil
 }
 
-func (bb *Bulb) pollProperties(ctx context.Context, addr string) {
-	ticker := time.NewTicker(propertyPollInterval)
-	defer ticker.Stop()
+func (b *Bulb) TurnOn(ctx context.Context, effect Effect, duration int) error {
+	return b.switchPower(ctx, PowerOn, effect, duration)
+}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			bb.refreshProperties(ctx, addr)
-		}
+func (b *Bulb) TurnOff(ctx context.Context, effect Effect, duration int) error {
+	return b.switchPower(ctx, PowerOff, effect, duration)
+}
+
+// Ping queries the bulb on its control connection and returns how long the
+// reply took. Commands on both connections share the bulb's processing, so a
+// slow reply means the bulb is falling behind.
+func (b *Bulb) Ping(ctx context.Context) (time.Duration, error) {
+	start := time.Now()
+	if _, err := b.call(ctx, "get_prop", "power"); err != nil {
+		return 0, err
 	}
+	return time.Since(start), nil
 }
 
-func (bb *Bulb) refreshProperties(ctx context.Context, addr string) {
-	props, err := bb.executeCommand(ctx, "get_prop", "power", "bright", "color_mode", "ct", "rgb", "hue", "sat", "name")
+func (b *Bulb) switchPower(ctx context.Context, power PowerStatus, effect Effect, duration int) error {
+	if _, err := b.call(ctx, "set_power", string(power), effect, duration); err != nil {
+		return err
+	}
+	b.setPower(power)
+	return nil
+}
+
+// EnableMusicMode asks the bulb to connect back to a local TCP listener and
+// runs fn with a MusicModeBulb that streams commands over that socket without
+// rate limits. Music mode ends when fn returns.
+//
+// The spec says closing the socket ends music mode, but on a Light Strip Pro
+// (strip8, fw 21) that is unreliable: music mode can stay on, and the next
+// set_music 1 then fails with "invalid params". So music mode is also switched
+// off explicitly on exit, and a start that fails that way is retried once after
+// switching it off.
+func (b *Bulb) EnableMusicMode(ctx context.Context, fn func(context.Context, *MusicModeBulb) error) error {
+	if b.conn == nil {
+		return ErrNotConnected
+	}
+
+	local, ok := b.conn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return eris.Errorf("unexpected local address type %T", b.conn.LocalAddr())
+	}
+
+	// Listen on the interface that already reaches the bulb; port 0 lets the OS pick a free port.
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: local.IP, Zone: local.Zone})
 	if err != nil {
-		if !eris.Is(err, context.Canceled) {
-			slog.Error("failed to get bulb props",
-				slog.String("addr", addr),
-				slog.Any("error", err),
-			)
+		return eris.Wrap(err, "start music mode listener")
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	start := func() error {
+		_, err := b.call(ctx, "set_music", 1, local.IP.String(), port)
+		return err
+	}
+	if err := start(); err != nil {
+		if !isInvalidParams(err) {
+			return eris.Wrap(err, "enable music mode")
 		}
-		return
+		// Most likely music mode was left on (by an earlier run or another app).
+		slog.Info("music mode may still be on from an earlier session; resetting it",
+			slog.String("addr", b.Addr().String()))
+		b.disableMusicMode(ctx)
+		if err := start(); err != nil {
+			return eris.Wrap(err, "enable music mode")
+		}
 	}
 
-	bb.updatePropertiesFromSlice(props, addr)
-}
-
-func (bb *Bulb) readMessages(ctx context.Context, addr string) {
-	buf := make([]byte, 1024)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
+	conn, err := acceptWithContext(ctx, ln, musicAcceptTimeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-
-		n, err := bb.conn.Read(buf)
-		if err != nil {
-			if eris.Is(err, net.ErrClosed) {
-				return
-			}
-
-			slog.Error("failed to read data from bulb connection",
-				slog.String("addr", addr),
-				slog.Any("error", err),
-			)
-			return
-		}
-
-		bb.handleIncomingPayload(string(buf[:n]), addr)
+		return eris.Wrapf(err, "bulb did not connect back to %s for music mode (is a firewall blocking incoming connections?)", ln.Addr())
 	}
-}
+	defer func() {
+		_ = conn.Close()
+		b.disableMusicMode(ctx)
+	}()
 
-func (bb *Bulb) handleIncomingPayload(payload, addr string) {
-	slog.Debug("received response from bulb",
-		slog.String("addr", addr),
-		slog.String("response", payload),
-	)
-
-	for raw := range strings.SplitSeq(payload, lineEnding) {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
+	// A small send buffer bounds how far behind the bulb can fall: if it
+	// stalls, writes block within about half a second of commands instead
+	// of queueing seconds of stale colours, so the newest colour wins.
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		if err := tcp.SetWriteBuffer(musicSendBuffer); err != nil {
+			slog.Warn("could not shrink music mode send buffer", utils.ErrAttr(err))
 		}
-
-		bb.handleMessageLine(line, addr)
 	}
+
+	// Keep the bulb's radio awake for as long as music mode lasts, so
+	// commands arrive when they are sent (see keepRadioAwake).
+	awake, stopAwake := context.WithCancel(ctx)
+	defer stopAwake()
+	go keepRadioAwake(awake, netip.AddrPortFrom(b.Addr().Addr(), radioWakePort), radioWakeInterval)
+
+	return fn(ctx, newMusicModeBulb(conn, b.musicColorStyle()))
 }
 
-func (bb *Bulb) handleMessageLine(line, addr string) {
+// disableMusicMode sends set_music 0, best effort. It still runs after ctx is
+// cancelled (shutdown), but waits at most musicStopTimeout. "invalid params"
+// means music mode was already off and is not reported.
+func (b *Bulb) disableMusicMode(ctx context.Context) {
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), musicStopTimeout)
+	defer cancel()
+
+	_, err := b.call(stopCtx, "set_music", 0)
 	switch {
-	case strings.HasPrefix(line, "{\"id\":"):
-		bb.decodeCommandResult(line, addr)
-	case strings.HasPrefix(line, "{\"method\":"):
-		bb.decodeNotification(line, addr)
-	}
-}
-
-func (bb *Bulb) decodeCommandResult(line, addr string) {
-	var result commandResult
-	if err := json.Unmarshal([]byte(line), &result); err != nil {
-		slog.Error("failed to unmarshal command result",
-			slog.String("addr", addr),
-			slog.String("json", line),
-			slog.Any("error", err),
-		)
-		return
-	}
-
-	bb.results <- result
-}
-
-func (bb *Bulb) decodeNotification(line, addr string) {
-	var note notification
-	if err := json.Unmarshal([]byte(line), &note); err != nil {
-		slog.Error("failed to unmarshal notification",
-			slog.String("addr", addr),
-			slog.String("json", line),
-			slog.Any("error", err),
-		)
-		return
-	}
-
-	bb.handleNotification(note, addr)
-}
-
-func (bb *Bulb) handleNotification(note notification, addr string) {
-	switch note.Method {
-	case "props":
-		bb.applyPropertyNotification(note.Params, addr)
-	}
-}
-
-func (bb *Bulb) applyPropertyNotification(params map[string]any, addr string) {
-	for key, value := range params {
-		switch key {
-		case "power":
-			if s, ok := value.(string); ok {
-				bb.power = PowerStatus(s)
-			} else {
-				bb.logUnexpectedType("power", value, addr)
-			}
-		case "bright":
-			if v, ok := asFloat64(value); ok {
-				bb.brightness = uint8(v)
-			} else {
-				bb.logUnexpectedType("bright", value, addr)
-			}
-		case "color_mode":
-			if v, ok := asFloat64(value); ok {
-				bb.colorMode = ColorMode(int(v))
-			} else {
-				bb.logUnexpectedType("color_mode", value, addr)
-			}
-		case "ct":
-			if v, ok := asFloat64(value); ok {
-				bb.colorTemperature = uint16(v)
-			} else {
-				bb.logUnexpectedType("ct", value, addr)
-			}
-		case "rgb":
-			if v, ok := asFloat64(value); ok {
-				bb.rgb = uint(v)
-			} else {
-				bb.logUnexpectedType("rgb", value, addr)
-			}
-		case "hue":
-			if v, ok := asFloat64(value); ok {
-				bb.hue = uint16(v)
-			} else {
-				bb.logUnexpectedType("hue", value, addr)
-			}
-		case "sat":
-			if v, ok := asFloat64(value); ok {
-				bb.saturation = uint8(v)
-			} else {
-				bb.logUnexpectedType("sat", value, addr)
-			}
-		case "name":
-			if s, ok := value.(string); ok {
-				bb.name = s
-			} else {
-				bb.logUnexpectedType("name", value, addr)
-			}
-		}
-	}
-}
-
-func (bb *Bulb) updatePropertiesFromSlice(props []string, addr string) {
-	for i, prop := range props {
-		switch i {
-		case 0:
-			bb.power = PowerStatus(prop)
-		case 1:
-			if v, ok := parseUint(prop, 10, 8, "brightness", addr); ok {
-				bb.brightness = uint8(v)
-			}
-		case 2:
-			if v, ok := parseUint(prop, 10, 8, "color mode", addr); ok {
-				bb.colorMode = ColorMode(v)
-			}
-		case 3:
-			if v, ok := parseUint(prop, 10, 16, "color temperature", addr); ok {
-				bb.colorTemperature = uint16(v)
-			}
-		case 4:
-			if v, ok := parseUint(prop, 10, 32, "RGB", addr); ok {
-				bb.rgb = uint(v)
-			}
-		case 5:
-			if v, ok := parseUint(prop, 10, 16, "hue", addr); ok {
-				bb.hue = uint16(v)
-			}
-		case 6:
-			if v, ok := parseUint(prop, 10, 8, "saturation", addr); ok {
-				bb.saturation = uint8(v)
-			}
-		case 7:
-			bb.name = prop
-		}
-	}
-}
-
-func (bb *Bulb) logUnexpectedType(field string, value any, addr string) {
-	slog.Warn("unexpected notification field type",
-		slog.String("addr", addr),
-		slog.String("field", field),
-		slog.String("type", fmt.Sprintf("%T", value)),
-	)
-}
-
-func parseUint(value string, base, bitSize int, field, addr string) (uint64, bool) {
-	v, err := strconv.ParseUint(value, base, bitSize)
-	if err != nil {
-		slog.Warn("failed to convert "+field+" to int",
-			slog.String("addr", addr),
-			slog.Any("error", err),
-		)
-		return 0, false
-	}
-
-	return v, true
-}
-
-func asFloat64(value any) (float64, bool) {
-	switch v := value.(type) {
-	case float64:
-		return v, true
-	case float32:
-		return float64(v), true
-	case int:
-		return float64(v), true
-	case int32:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case uint:
-		return float64(v), true
-	case uint32:
-		return float64(v), true
-	case uint64:
-		return float64(v), true
+	case err == nil:
+		slog.Debug("music mode disabled", slog.String("addr", b.Addr().String()))
+	case isInvalidParams(err):
+		slog.Debug("music mode was already off", slog.String("addr", b.Addr().String()))
 	default:
-		return 0, false
+		slog.Warn("failed to disable music mode", slog.String("addr", b.Addr().String()), utils.ErrAttr(err))
 	}
 }
 
-func getCommandExecutionCallback(results <-chan commandResult, wait time.Duration) func(context.Context, command) ([]string, error) {
-	return func(ctx context.Context, cmd command) ([]string, error) {
-		select {
-		case result := <-results:
-			if result.ID == cmd.ID {
-				if result.Error != nil {
-					return nil, eris.Wrapf(result.Error, "failed to execute command %s (%v)", cmd.Method, cmd.Params)
-				}
+// errCodeInvalidParams is the error code the bulb returns for set_music when
+// music mode is already in the requested state (observed on strip8, fw 21).
+const errCodeInvalidParams = -5001
 
-				if len(result.Result) == 1 && result.Result[0] == "ok" {
-					return nil, nil
-				}
+func isInvalidParams(err error) bool {
+	var cmdErr *commandError
+	return errors.As(err, &cmdErr) && cmdErr.Code == errCodeInvalidParams
+}
 
-				return result.Result, nil
-			}
-		case <-time.After(wait):
-			return nil, eris.New("command timed out")
-		case <-ctx.Done():
-			return nil, eris.Wrapf(ctx.Err(), "failed to execute command %s (%v)", cmd.Method, cmd.Params)
+// musicColorStyle picks how colour updates are sent in music mode. set_hsv and
+// set_bright with "sudden" apply instantly, so they are preferred. They are
+// standard methods of colour bulbs, so they are also used when the support
+// list is unknown (bulb given by address rather than discovered).
+func (b *Bulb) musicColorStyle() colorStyle {
+	hsv, known := b.supports("set_hsv")
+	bright, _ := b.supports("set_bright")
+	if !known || (hsv && bright) {
+		return styleSudden
+	}
+	if scene, _ := b.supports("set_scene"); scene {
+		return styleScene
+	}
+	return styleFlow
+}
+
+func acceptWithContext(ctx context.Context, ln *net.TCPListener, timeout time.Duration) (net.Conn, error) {
+	if err := ln.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = ln.SetDeadline(time.Now()) })
+	defer stop()
+
+	conn, err := ln.Accept()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
+		return nil, err
+	}
+	return conn, nil
+}
 
-		return nil, nil
+func (b *Bulb) refreshProperties(ctx context.Context) error {
+	params := make([]any, len(trackedProps))
+	for i, p := range trackedProps {
+		params[i] = p
+	}
+
+	values, err := b.call(ctx, "get_prop", params...)
+	if err != nil {
+		return err
+	}
+
+	for i, value := range values {
+		if i < len(trackedProps) {
+			b.setProp(trackedProps[i], value)
+		}
+	}
+	return nil
+}
+
+// call sends a command and waits for the RESULT carrying the same id.
+func (b *Bulb) call(ctx context.Context, method string, params ...any) ([]string, error) {
+	if b.conn == nil {
+		return nil, ErrNotConnected
+	}
+	if supported, _ := b.supports(method); !supported {
+		return nil, eris.Wrapf(ErrUnsupported, "%s", method)
+	}
+	if params == nil {
+		params = []any{} // the spec requires an array, never null
+	}
+
+	id := int(b.nextID.Add(1))
+	payload, err := command{ID: id, Method: method, Params: params}.encode()
+	if err != nil {
+		return nil, err
+	}
+
+	ch := make(chan commandResult, 1)
+	b.pendingMu.Lock()
+	b.pending[id] = ch
+	b.pendingMu.Unlock()
+	defer func() {
+		b.pendingMu.Lock()
+		delete(b.pending, id)
+		b.pendingMu.Unlock()
+	}()
+
+	slog.Debug("sending command", slog.String("addr", b.Addr().String()), slog.String("command", string(bytes.TrimSpace(payload))))
+	if _, err := b.conn.Write(payload); err != nil {
+		return nil, eris.Wrapf(err, "send %s", method)
+	}
+
+	timer := time.NewTimer(b.timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return nil, eris.Wrapf(res.err, "%s %v", method, params)
+		}
+		return res.values, nil
+	case <-timer.C:
+		return nil, eris.Errorf("%s: no response within %s", method, b.timeout)
+	case <-ctx.Done():
+		return nil, eris.Wrapf(ctx.Err(), "%s", method)
+	case <-b.readerDone:
+		return nil, eris.Wrapf(ErrConnectionClosed, "%s", method)
+	}
+}
+
+func (b *Bulb) readLoop() {
+	defer close(b.readerDone)
+
+	// Messages are CRLF-terminated JSON lines; ScanLines strips the CR.
+	scanner := bufio.NewScanner(b.conn)
+	for scanner.Scan() {
+		b.handleLine(scanner.Bytes())
+	}
+
+	if b.closing.Load() {
+		return
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Error("failed to read from bulb", slog.String("addr", b.Addr().String()), utils.ErrAttr(err))
+		return
+	}
+	slog.Warn("bulb closed the control connection", slog.String("addr", b.Addr().String()))
+}
+
+func (b *Bulb) handleLine(line []byte) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return
+	}
+
+	slog.Debug("received from bulb", slog.String("addr", b.Addr().String()), slog.String("message", string(line)))
+
+	var msg message
+	if err := json.Unmarshal(line, &msg); err != nil {
+		slog.Warn("failed to decode bulb message",
+			slog.String("addr", b.Addr().String()),
+			slog.String("message", string(line)),
+			utils.ErrAttr(err),
+		)
+		return
+	}
+
+	switch {
+	case msg.ID != nil:
+		b.deliver(*msg.ID, msg)
+	case msg.Method == "props":
+		for key, value := range msg.Params {
+			b.setProp(key, propString(value))
+		}
+	}
+}
+
+// deliver hands a RESULT to the caller waiting on id. Results nobody waits for
+// (the caller timed out or was cancelled) are dropped, never blocking the reader.
+func (b *Bulb) deliver(id int, msg message) {
+	b.pendingMu.Lock()
+	ch, ok := b.pending[id]
+	b.pendingMu.Unlock()
+	if !ok {
+		slog.Debug("dropping result for unknown command", slog.String("addr", b.Addr().String()), slog.Int("id", id))
+		return
+	}
+
+	var res commandResult
+	if msg.Error != nil {
+		res.err = msg.Error
+	} else {
+		res.values = make([]string, len(msg.Result))
+		for i, v := range msg.Result {
+			res.values[i] = propString(v)
+		}
+	}
+
+	select {
+	case ch <- res:
+	default: // duplicate result for the same id
 	}
 }

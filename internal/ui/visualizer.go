@@ -4,39 +4,38 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/crazy3lf/colorconv"
 	"github.com/cybre/yeelight-music-sync/internal/utils"
 )
 
+// VisualizerFrame is what the visualizer shows for one frame of audio: the
+// light's colour and the parts of the music that produced it.
 type VisualizerFrame struct {
-	Hue          float64
-	Saturation   float64
-	Brightness   float64
-	Intensity    float64
-	Energy       float64
+	Hue        float64
+	Saturation float64
+	Brightness float64
+
+	Loudness     float64 // 0..1
+	Energy       float64 // how intense the section is, 0..1
 	Beat         bool
 	BeatStrength float64
-	BeatPulse    float64
-	Bass         float64
-	Mid          float64
-	Treble       float64
-	Sparkle      float64
-	Centroid     float64
-	Rolloff      float64
-	Mode         string
+	Flash        float64 // kick flash, 0..1
+	Bass         float64 // held bass, 0..1
+	Snare        float64 // snare accent, 0..1
+	Sparkle      float64 // hi-hat wash, 0..1
+	Harmony      float64 // -1..1
+	Melody       float64 // -1..1
+	Build        float64 // build-up, 0..1
+	Tempo        float64 // bpm, 0 until the beat clock locks
+	BeatInPhrase int     // 0-based, -1 if the beat clock is not running
 }
 
+// Visualizer is the terminal screen of --visualize.
 type Visualizer struct {
-	program   *tea.Program
-	mu        sync.Mutex
-	lastSend  time.Time
-	throttle  time.Duration
-	closeOnce sync.Once
+	screen
 }
 
 type frameMsg struct {
@@ -50,8 +49,7 @@ type visualizerModel struct {
 	ready       bool
 	width       int
 	height      int
-	onExit      func()
-	exitOnce    sync.Once
+	exit        exitHook
 }
 
 var (
@@ -72,38 +70,15 @@ const (
 )
 
 func NewVisualizer(onExit func()) *Visualizer {
-	model := &visualizerModel{onExit: onExit}
-	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
-
-	v := &Visualizer{
-		program:  program,
-		throttle: renderLatency,
-	}
-
-	go program.Run()
-
+	v := &Visualizer{}
+	v.start("visualizer", &visualizerModel{exit: exitHook{fn: onExit}}, renderLatency)
 	return v
 }
 
+// Update shows the latest frame. Frames come faster than the screen redraws;
+// extra ones are dropped.
 func (v *Visualizer) Update(frame VisualizerFrame) {
-	v.mu.Lock()
-	if time.Since(v.lastSend) < v.throttle {
-		v.mu.Unlock()
-		return
-	}
-	v.lastSend = time.Now()
-	v.mu.Unlock()
-
-	v.program.Send(frameMsg{
-		frame:      frame,
-		receivedAt: time.Now(),
-	})
-}
-
-func (v *Visualizer) Close() {
-	v.closeOnce.Do(func() {
-		v.program.Quit()
-	})
+	v.send(frameMsg{frame: frame, receivedAt: time.Now()})
 }
 
 func (m *visualizerModel) Init() tea.Cmd {
@@ -120,12 +95,8 @@ func (m *visualizerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastUpdated = msg.receivedAt
 		m.ready = true
 	case tea.KeyMsg:
-		switch {
-		case msg.Type == tea.KeyCtrlC:
-			m.invokeExit()
-			return m, tea.Quit
-		case msg.String() == "q", msg.String() == "esc":
-			m.invokeExit()
+		if msg.Type == tea.KeyCtrlC || msg.String() == "q" || msg.String() == "esc" {
+			m.exit.invoke()
 			return m, tea.Quit
 		}
 	case tea.QuitMsg:
@@ -169,7 +140,7 @@ func renderVisualizerView(frame VisualizerFrame, updatedAt time.Time) string {
 func renderHeader(frame VisualizerFrame, updatedAt time.Time) string {
 	sat := utils.Clamp(frame.Saturation/100, 0.0, 1.0)
 	val := utils.Clamp(frame.Brightness/100, 0.0, 1.0)
-	color := lipgloss.Color(hexColorFromHSV(frame.Hue, sat, val))
+	color := lipgloss.Color(utils.HexFromHSV(frame.Hue, sat, val))
 
 	title := titleStyle.
 		Foreground(color).
@@ -180,8 +151,7 @@ func renderHeader(frame VisualizerFrame, updatedAt time.Time) string {
 }
 
 func renderMetrics(frame VisualizerFrame) string {
-	mode := renderMetric("Mode", normalizeMode(frame.Mode))
-	intensity := renderMetric("Intensity", fmt.Sprintf("%4.2f", utils.Clamp(frame.Intensity, 0.0, 1.0)))
+	loudness := renderMetric("Loudness", fmt.Sprintf("%4.2f", utils.Clamp(frame.Loudness, 0.0, 1.0)))
 	energy := renderMetric("Energy", fmt.Sprintf("%4.2f", utils.Clamp(frame.Energy, 0.0, 1.0)))
 
 	hsv := renderMetric("HSV", fmt.Sprintf("%3.0f°/%3.0f%%/%3.0f%%",
@@ -190,9 +160,14 @@ func renderMetrics(frame VisualizerFrame) string {
 		utils.Clamp(frame.Brightness, 0.0, 100.0),
 	))
 	beat := renderBeatMetric(frame)
-	pulse := renderMetric("Beat Pulse", fmt.Sprintf("%4.2f", utils.Clamp(frame.BeatPulse, 0.0, 1.0)))
+	pulse := renderMetric("Flash", fmt.Sprintf("%4.2f", utils.Clamp(frame.Flash, 0.0, 1.0)))
 
-	top := lipgloss.JoinHorizontal(lipgloss.Left, mode, "   ", intensity, "   ", energy)
+	tempo := renderMetric("Tempo", "—")
+	if frame.Tempo > 0 && frame.BeatInPhrase >= 0 {
+		tempo = renderMetric("Tempo", fmt.Sprintf("%3.0f bpm · beat %2d", frame.Tempo, frame.BeatInPhrase+1))
+	}
+
+	top := lipgloss.JoinHorizontal(lipgloss.Left, tempo, "   ", loudness, "   ", energy)
 	bottom := lipgloss.JoinHorizontal(lipgloss.Left, hsv, "   ", beat, "   ", pulse)
 
 	return lipgloss.JoinVertical(lipgloss.Left, top, bottom)
@@ -232,7 +207,7 @@ func renderColorSwatch(frame VisualizerFrame) string {
 	for i := range swatchBlocks {
 		progress := float64(i) / float64(swatchBlocks-1)
 		value := utils.Clamp(0.15+0.85*progress*bri, 0.0, 1.0)
-		color := lipgloss.Color(hexColorFromHSV(frame.Hue, sat, value))
+		color := lipgloss.Color(utils.HexFromHSV(frame.Hue, sat, value))
 		blocks[i] = lipgloss.NewStyle().Background(color).Render("  ")
 	}
 
@@ -255,14 +230,16 @@ func renderColorSwatch(frame VisualizerFrame) string {
 
 func renderBars(frame VisualizerFrame) string {
 	lines := []string{
+		renderBar("Loudness", frame.Loudness, vizThemes["Loudness"]),
 		renderBar("Energy", frame.Energy, vizThemes["Energy"]),
-		renderBar("Beat Pulse", frame.BeatPulse, vizThemes["Beat Pulse"]),
+		renderBar("Kick flash", frame.Flash, vizThemes["Kick"]),
 		renderBar("Bass", frame.Bass, vizThemes["Bass"]),
-		renderBar("Mid", frame.Mid, vizThemes["Mid"]),
-		renderBar("Treble", frame.Treble, vizThemes["Treble"]),
-		renderBar("Sparkle", frame.Sparkle, vizThemes["Sparkle"]),
-		renderBar("Centroid", frame.Centroid, vizThemes["Centroid"]),
-		renderBar("Rolloff", frame.Rolloff, vizThemes["Rolloff"]),
+		renderBar("Snare", frame.Snare, vizThemes["Snare"]),
+		renderBar("Hi-hat", frame.Sparkle, vizThemes["Hi-hat"]),
+		// Harmony and melody swing either side of the middle of the bar.
+		renderBar("Harmony", (frame.Harmony+1)/2, vizThemes["Harmony"]),
+		renderBar("Melody", (frame.Melody+1)/2, vizThemes["Melody"]),
+		renderBar("Build-up", frame.Build, vizThemes["Build-up"]),
 	}
 	return strings.Join(lines, "\n")
 }
@@ -293,7 +270,7 @@ func renderBar(label string, value float64, theme barTheme) string {
 			progress := float64(i) / float64(steps)
 			hue := theme.HueStart + (theme.HueEnd-theme.HueStart)*progress
 			value := utils.Clamp(theme.ValueBase+theme.ValueSpan*progress, 0.0, 1.0)
-			color := lipgloss.Color(hexColorFromHSV(hue, theme.Saturation, value))
+			color := lipgloss.Color(utils.HexFromHSV(hue, theme.Saturation, value))
 			builder.WriteString(lipgloss.NewStyle().
 				Foreground(color).
 				Render(theme.FilledChar))
@@ -355,7 +332,7 @@ var vizThemes = map[string]barTheme{
 		FilledChar: "█",
 		EmptyChar:  "░",
 	},
-	"Beat Pulse": {
+	"Kick": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("204")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("213")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("237")),
@@ -375,7 +352,7 @@ var vizThemes = map[string]barTheme{
 		ValueBase:  0.4,
 		ValueSpan:  0.5,
 	},
-	"Mid": {
+	"Snare": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("226")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("229")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
@@ -385,7 +362,7 @@ var vizThemes = map[string]barTheme{
 		ValueBase:  0.35,
 		ValueSpan:  0.55,
 	},
-	"Treble": {
+	"Hi-hat": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("123")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("159")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
@@ -395,7 +372,7 @@ var vizThemes = map[string]barTheme{
 		ValueBase:  0.35,
 		ValueSpan:  0.5,
 	},
-	"Sparkle": {
+	"Harmony": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("177")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("213")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
@@ -405,7 +382,7 @@ var vizThemes = map[string]barTheme{
 		ValueBase:  0.4,
 		ValueSpan:  0.5,
 	},
-	"Centroid": {
+	"Melody": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("81")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("153")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
@@ -415,7 +392,7 @@ var vizThemes = map[string]barTheme{
 		ValueBase:  0.35,
 		ValueSpan:  0.45,
 	},
-	"Rolloff": {
+	"Loudness": {
 		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("45")).Bold(true),
 		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("117")),
 		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
@@ -424,6 +401,16 @@ var vizThemes = map[string]barTheme{
 		Saturation: 0.75,
 		ValueBase:  0.35,
 		ValueSpan:  0.45,
+	},
+	"Build-up": {
+		LabelStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true),
+		ValueStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("255")),
+		EmptyStyle: lipgloss.NewStyle().Foreground(lipgloss.Color("236")),
+		HueStart:   40,
+		HueEnd:     60,
+		Saturation: 0.3,
+		ValueBase:  0.5,
+		ValueSpan:  0.5,
 	},
 }
 
@@ -444,30 +431,4 @@ func normalizeBarTheme(theme barTheme) barTheme {
 		theme.ValueBase = defaultBarTheme.ValueBase
 	}
 	return theme
-}
-
-func hexColorFromHSV(h, s, v float64) string {
-	s = utils.Clamp(s, 0.0, 1.0)
-	v = utils.Clamp(v, 0.0, 1.0)
-	r, g, b, err := colorconv.HSVToRGB(h, s, v)
-	if err != nil {
-		return "#FFFFFF"
-	}
-	return fmt.Sprintf("#%02x%02x%02x", r, g, b)
-}
-
-func normalizeMode(mode string) string {
-	mode = strings.TrimSpace(mode)
-	if mode == "" {
-		return "unknown"
-	}
-	return mode
-}
-
-func (m *visualizerModel) invokeExit() {
-	m.exitOnce.Do(func() {
-		if m.onExit != nil {
-			m.onExit()
-		}
-	})
 }

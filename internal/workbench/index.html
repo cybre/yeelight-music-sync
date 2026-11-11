@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Light Tuning Workbench</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --panel: #ffffff; --text: #1c1c1a; --muted: #6a6a64; --grid: #e4e3de; --hover: #f0efea;
+    --accent: #5b3fd6; --drop: #e07a10; --false: #d11a5c; --line: #2f6fd6; --beat: #d6452f; --snare: #1a9a4a; --hat: #2f8fd6; --energy: #d6452f; --melody: #0f8a8a; --change: #8a3ffc; --mark: #0f8a5f; --hit: #0f8a5f1f;
+    --playhead: #1c1c1a; --warn: #b45309; --good: #0f8a5f;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --panel: #1d1d1b; --text: #ecebe6; --muted: #9b9a94; --grid: #2d2d2a; --hover: #262624;
+      --accent: #a894ff; --drop: #ffa53d; --false: #ff5c96; --line: #6ea2ff; --beat: #ff7a64; --snare: #4fd683; --hat: #6ec0ff; --energy: #ff7a64; --melody: #4fd6d6; --change: #b48cff; --mark: #3ccf98; --hit: #3ccf981f;
+      --playhead: #ffffff; --warn: #f59e0b; --good: #3ccf98;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 14px 16px 6px; }
+  h1 { font-size: 17px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
+  .status { color: var(--muted); font-size: 13px; }
+  .layout { display: grid; grid-template-columns: 240px minmax(0, 1fr) 330px; gap: 12px; padding: 8px 16px 24px; }
+  @media (max-width: 1100px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+  .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 12px; min-width: 0; }
+  .songs { list-style: none; margin: 0; padding: 0; }
+  .songs li { padding: 7px 8px; border-radius: 7px; cursor: pointer; }
+  .songs li:hover { background: var(--hover); }
+  .songs li.active { background: var(--hover); outline: 1px solid var(--accent); }
+  .songs .name { font-weight: 600; overflow-wrap: anywhere; }
+  .songs .meta { color: var(--muted); font-size: 12px; }
+  .transport { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--grid); border-radius: 7px; padding: 4px 11px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .time { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; padding: 0; list-style: none; }
+  .chips li { border: 1px solid var(--grid); border-radius: 6px; padding: 2px 8px; font-size: 12.5px; }
+  .scroll { overflow-x: auto; border: 1px solid var(--grid); border-radius: 8px; }
+  canvas { position: sticky; left: 0; display: block; cursor: crosshair; }
+  .spacer { height: 1px; }
+  .readout { min-height: 1.45em; margin-top: 6px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .keys { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+  kbd { font: 11.5px ui-monospace, monospace; border: 1px solid var(--grid); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; }
+  .param { margin: 0 0 12px; }
+  .param label { display: flex; justify-content: space-between; gap: 8px; font-weight: 500; }
+  .param .value { font-variant-numeric: tabular-nums; }
+  .param .value.changed { color: var(--accent); font-weight: 600; }
+  .param input { width: 100%; accent-color: var(--accent); }
+  .param .help { color: var(--muted); font-size: 12px; }
+  .group { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  .better { color: var(--good); } .worse { color: var(--warn); } .changed { color: var(--accent); }
+  .scores table { font-size: 12px; }
+  .scores th, .scores td { padding: 4px 3px; }
+  .scores td:first-child { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+  .scores .note { margin-top: 6px; color: var(--muted); font-size: 12px; }
+  tr.total td { font-weight: 600; border-bottom: none; }
+  .scores { margin-top: 12px; overflow-x: auto; }
+  .legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 3px; margin-right: 5px; vertical-align: middle; background: var(--c); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Light Tuning Workbench</h1>
+  <span class="status" id="status">Loading…</span>
+</header>
+<div class="layout">
+  <aside class="panel">
+    <h2>Recordings</h2>
+    <ul class="songs" id="songs"></ul>
+  </aside>
+  <main class="panel">
+    <div class="transport">
+      <button id="play" title="Play / pause (space)">Play</button>
+      <span class="time" id="time">0:00.0</span>
+      <button id="zoomOut" title="Zoom out (−)">−</button>
+      <button id="zoomIn" title="Zoom in (+)">+</button>
+      <button id="fit">Fit</button>
+      <button id="follow" title="Keep the playhead in view while playing">Follow: on</button>
+      <button id="light" disabled title="Show the replay on the light while the song plays (start with --strip)">Light: not connected</button>
+      <label class="time" title="Delay the light by this much (negative: earlier), to line it up with what you hear">Offset <input id="offset" type="number" step="10" min="-2000" max="2000" value="0" style="width:5.5em"> ms</label>
+    </div>
+    <ul class="chips" id="summary"></ul>
+    <div class="scroll" id="scroll"><canvas id="c"></canvas><div class="spacer" id="spacer"></div></div>
+    <div class="readout" id="readout">Hover the timeline for details; click to jump there.</div>
+    <div class="keys"><kbd>space</kbd> play/pause · <kbd>d</kbd> mark a drop · <kbd>m</kbd> mark any moment · click a mark to select it, drag to move, <kbd>⌫</kbd> to delete · <kbd>←</kbd>/<kbd>→</kbd> step 1 s (<kbd>shift</kbd> 5 s) · marks save automatically</div>
+    <div class="legend">
+      <span style="--c: var(--change)">colour change</span>
+      <span style="--c: var(--drop)">detected drop</span>
+      <span style="--c: var(--false)">false drop (no mark)</span>
+      <span style="--c: var(--mark)">your mark</span>
+      <span style="--c: var(--beat)">kick (height = strength)</span>
+      <span style="--c: var(--snare)">snare</span>
+      <span style="--c: var(--hat)">hi-hat</span>
+      <span style="--c: var(--energy)">energy</span>
+      <span style="--c: var(--melody)">melody</span>
+      <span style="--c: var(--drop)">build-up</span>
+      <span style="--c: var(--playhead)">playhead</span>
+    </div>
+    <audio id="audio" preload="auto"></audio>
+  </main>
+  <aside class="panel">
+    <h2>Settings</h2>
+    <div id="params"></div>
+    <div class="actions">
+      <button class="primary" id="save" disabled>Save</button>
+      <button id="revert" disabled>Revert to saved</button>
+      <button id="defaults">Defaults</button>
+    </div>
+    <div class="status" id="saveStatus"></div>
+    <div class="scores">
+      <h2 style="margin-top:14px">All recordings</h2>
+      <table><thead><tr><th>Song</th><th id="dropsHead">Drops</th><th title="Detected drops with no drop mark near them">False</th><th title="Colour changes, and in brackets how many of them were new sections">Colours</th><th title="Colour updates sent to the light per second">Upd/s</th><th title="The beat clock's tempo in bpm (the median while it ran); – if it never started">Tempo</th></tr></thead><tbody id="scores"></tbody></table>
+      <div class="note">Against the saved settings: <span class="better">better</span>, <span class="worse">worse</span>, <span class="changed">different</span></div>
+    </div>
+  </aside>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const fmt = t => { const s = Math.max(0, t); return Math.floor(s / 60) + ":" + (s % 60).toFixed(1).padStart(4, "0"); };
+
+const state = { params: [], defaults: {}, saved: {}, settings: {}, songs: [], song: null, tl: null, marks: [], selected: -1, follow: true, savedSummaries: {}, stripConnected: false, lightOn: true };
+const audio = $("audio"), scroll = $("scroll"), canvas = $("c"), ctx = canvas.getContext("2d");
+
+async function api(method, url, body) {
+  const res = await fetch(url, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  if (!res.ok) throw new Error(await res.text());
+  return res.status === 204 ? null : res.json();
+}
+const setStatus = (msg) => { $("status").textContent = msg; };
+
+// ---- Settings ----------------------------------------------------------
+function renderParams() {
+  const box = $("params"); box.innerHTML = "";
+  let group = "";
+  for (const p of state.params) {
+    if (p.group !== group) { group = p.group; const g = document.createElement("div"); g.className = "group"; g.textContent = group; box.append(g); }
+    const wrap = document.createElement("div"); wrap.className = "param";
+    wrap.innerHTML = `<label for="p-${p.key}"><span></span><span class="value"></span></label><input type="range" id="p-${p.key}"><div class="help"></div>`;
+    wrap.querySelector("label span").textContent = p.label;
+    wrap.querySelector(".help").textContent = p.help;
+    const input = wrap.querySelector("input");
+    Object.assign(input, { min: p.min, max: p.max, step: p.step, value: state.settings[p.key] });
+    input.addEventListener("input", () => { state.settings[p.key] = Number(input.value); updateParamValues(); scheduleReplay(); });
+    box.append(wrap);
+  }
+  updateParamValues();
+}
+function updateParamValues() {
+  let dirty = false;
+  for (const p of state.params) {
+    const el = document.querySelector(`#p-${p.key}`).parentElement.querySelector(".value");
+    const v = state.settings[p.key];
+    el.textContent = Number.isInteger(p.step) ? v : v.toFixed(Math.max(0, -Math.floor(Math.log10(p.step))));
+    el.classList.toggle("changed", v !== state.defaults[p.key]);
+    el.title = v !== state.defaults[p.key] ? `default ${state.defaults[p.key]}` : "default";
+    if (v !== state.saved[p.key]) dirty = true;
+  }
+  $("save").disabled = !dirty; $("revert").disabled = !dirty;
+  $("saveStatus").textContent = dirty ? "Unsaved changes" : `Matches ${state.tuningPath}`;
+}
+function setSettings(s) {
+  state.settings = { ...s };
+  for (const p of state.params) document.querySelector(`#p-${p.key}`).value = state.settings[p.key];
+  updateParamValues(); scheduleReplay();
+}
+$("save").onclick = async () => {
+  try { await api("PUT", "/api/tuning", state.settings); state.saved = { ...state.settings }; updateParamValues(); $("saveStatus").textContent = `Saved to ${state.tuningPath}`; await scoreAll(true); }
+  catch (e) { $("saveStatus").textContent = "Save failed: " + e.message; }
+};
+$("revert").onclick = () => setSettings(state.saved);
+$("defaults").onclick = () => setSettings(state.defaults);
+
+// ---- Replay and scores -------------------------------------------------
+let replayTimer = 0, replaySeq = 0;
+function scheduleReplay() { clearTimeout(replayTimer); replayTimer = setTimeout(() => { replaySong(); scoreAll(false); }, 180); }
+async function replaySong() {
+  if (!state.song) return;
+  const seq = ++replaySeq;
+  setStatus("Replaying…");
+  try {
+    const tl = await api("POST", `/api/replay/${encodeURIComponent(state.song.name)}`, state.settings);
+    if (seq !== replaySeq) return; // a newer replay is on its way
+    state.tl = tl; renderSummary(); layout(); setStatus(`${state.song.name} · replayed with the current settings`);
+    if (!audio.paused) stripPlay(); // the light follows the new settings too
+  } catch (e) { setStatus("Replay failed: " + e.message); }
+}
+function renderSummary() {
+  const s = state.tl.summary, r = s.Score, ul = $("summary"); ul.innerHTML = "";
+  const items = [
+    `${s.Beats} beats (${r.BeatsPerMinute.toFixed(0)}/min)`,
+    s.Tempo > 0 ? `${s.Tempo.toFixed(1)} bpm` : "beat clock never started",
+    `${s.ColourChanges} colour changes`,
+    `${s.SentPerSecond.toFixed(1)} updates/s`,
+  ];
+  if (r.DropMarks) items.push(`drops ${r.DropsHit}/${r.DropMarks} detected` + (r.DropsHit ? ` · ${signed(r.DropDelay)} after the mark (median)` : ""));
+  items.push(`${r.FalseDrops} false drop${r.FalseDrops === 1 ? "" : "s"}`);
+  if (r.OtherMarks) items.push(`${r.OthersHit}/${r.OtherMarks} other marks with a colour change`);
+  for (const t of items) { const li = document.createElement("li"); li.textContent = t; ul.append(li); }
+}
+const pm = v => (v >= 0 ? "+" : "") + v.toFixed(2);
+const signed = v => pm(v) + " s";
+// A replay's Score (worked out by the server) sums it up: drop marks against
+// detected drops, other marks against colour changes.
+async function scoreAll(savedToo) {
+  try {
+    const now = await api("POST", "/api/score", state.settings);
+    if (savedToo || !Object.keys(state.savedSummaries).length) {
+      const base = await api("POST", "/api/score", state.saved);
+      state.savedSummaries = Object.fromEntries(base.map(x => [x.name, x.summary]));
+    }
+    const tbody = $("scores"); tbody.innerHTML = "";
+    // A cell judged against the saved settings (d > 0: better), and one only
+    // compared with them, where neither way is better.
+    const td = (text, cls, title) => { const el = document.createElement("td"); el.textContent = text; if (cls) el.className = cls; if (title) el.title = title; return el; };
+    const judged = (text, d) => td(text, d > 0 ? "better" : d < 0 ? "worse" : "");
+    const compared = (text, was) => was === undefined || was === text ? td(text) : td(text, "changed", `With the saved settings: ${was}`);
+    const colours = (changes, sections) => `${changes} (${sections})`;
+    const tempo = sum => sum.Tempo > 0 ? sum.Tempo.toFixed(1) : "–";
+    const total = { hit: 0, drops: 0, falses: 0, changes: 0, sections: 0 }, base = { hit: 0, falses: 0, changes: 0, sections: 0 };
+    for (const x of now) {
+      const sum = x.summary, r = sum.Score, was = state.savedSummaries[x.name], b = was && was.Score;
+      const tr = document.createElement("tr");
+      tr.append(
+        td(x.name, "", x.name),
+        judged(r.DropMarks ? `${r.DropsHit}/${r.DropMarks}` : "–", b ? r.DropsHit - b.DropsHit : 0),
+        judged(String(r.FalseDrops), b ? b.FalseDrops - r.FalseDrops : 0),
+        compared(colours(sum.ColourChanges, sum.Sections), was && colours(was.ColourChanges, was.Sections)),
+        compared(sum.SentPerSecond.toFixed(1), was && was.SentPerSecond.toFixed(1)),
+        compared(tempo(sum), was && tempo(was)));
+      tbody.append(tr);
+      total.hit += r.DropsHit; total.drops += r.DropMarks; total.falses += r.FalseDrops; total.changes += sum.ColourChanges; total.sections += sum.Sections;
+      if (was) { base.hit += b.DropsHit; base.falses += b.FalseDrops; base.changes += was.ColourChanges; base.sections += was.Sections; }
+    }
+    const known = now.length > 0 && now.every(x => state.savedSummaries[x.name]);
+    const tr = document.createElement("tr"); tr.className = "total";
+    tr.append(
+      td("All"),
+      judged(`${total.hit}/${total.drops}`, known ? total.hit - base.hit : 0),
+      judged(String(total.falses), known ? base.falses - total.falses : 0),
+      compared(colours(total.changes, total.sections), known ? colours(base.changes, base.sections) : undefined),
+      td(""), td(""));
+    tbody.append(tr);
+  } catch (e) { setStatus("Scoring failed: " + e.message); }
+}
+
+// ---- Songs -------------------------------------------------------------
+function renderSongs() {
+  const ul = $("songs"); ul.innerHTML = "";
+  for (const s of state.songs) {
+    const li = document.createElement("li");
+    li.classList.toggle("active", state.song && s.name === state.song.name);
+    li.innerHTML = `<div class="name"></div><div class="meta"></div>`;
+    li.querySelector(".name").textContent = s.name;
+    li.querySelector(".meta").textContent = `${fmt(s.duration)} · ${s.marks.length} marks` + (s.gaps ? ` · ${s.gaps} dropped blocks` : "");
+    li.onclick = () => selectSong(s);
+    ul.append(li);
+  }
+}
+async function selectSong(s) {
+  audio.pause(); stripPause();
+  state.song = s; state.selected = -1; state.tl = null;
+  audio.src = `/audio/${encodeURIComponent(s.name)}`;
+  state.marks = s.marks.map(m => ({ ...m }));
+  renderSongs();
+  await replaySong();
+  pps = Math.max(scroll.clientWidth / duration(), 20); layout();
+}
+
+// ---- Marks -------------------------------------------------------------
+let saveTimer = 0;
+function marksChanged() {
+  state.marks.sort((a, b) => a.t - b.t);
+  draw();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try {
+      await api("PUT", `/api/marks/${encodeURIComponent(state.song.name)}`, state.marks);
+      state.song.marks = state.marks.map(m => ({ ...m })); renderSongs();
+      setStatus("Marks saved"); replaySong(); scoreAll(true);
+    } catch (e) { setStatus("Saving marks failed: " + e.message); }
+  }, 400);
+}
+function addMark(label) {
+  if (!state.song) return;
+  state.marks.push({ t: Math.round(audio.currentTime * 1000) / 1000, label });
+  state.selected = -1; marksChanged();
+}
+
+// ---- Timeline ----------------------------------------------------------
+// A row draws lines (one value per frame, scaled from min to max) and ticks
+// (a vertical line per hit, as tall as it is strong).
+const rows = [
+  { name: "marks", h: 22 },
+  { name: "light (as shown)", h: 36, strip: i => state.tl.colour[i] },
+  { name: "", h: 8, strip: i => `hsl(${state.tl.home[i]} 100% 50%)` },
+  { name: "brightness", h: 60, lines: [{ key: "bright", max: 100 }] },
+  { name: "bass + kicks", h: 80, lines: [{ key: "bass" }], ticks: [{ key: "beat", colour: "--beat" }] },
+  { name: "snares + hi-hats", h: 44, ticks: [{ key: "hat", colour: "--hat" }, { key: "snare", colour: "--snare" }] },
+  { name: "loudness + energy", h: 50, lines: [{ key: "loud" }, { key: "energy", colour: "--energy" }] },
+  { name: "harmony + melody", h: 50, lines: [{ key: "harmony", min: -1 }, { key: "melody", min: -1, colour: "--melody" }] },
+  { name: "change (new section at the dashed line) + build-up", h: 50, rule: () => state.settings.section_change / 3,
+    lines: [{ key: "novelty", max: 3 }, { key: "build", colour: "--drop" }] },
+];
+const axisH = 20, gap = 6, labelH = 16;
+let rowY = axisH; // not "top": that is window.top
+for (const r of rows) { r.y = rowY; rowY += r.h + gap; }
+const height = rowY;
+let pps = 40; // pixels per second
+
+const duration = () => state.song ? state.song.duration : 1;
+const toX = t => (t - scroll.scrollLeft / pps) * pps;
+const toT = x => scroll.scrollLeft / pps + x / pps;
+
+function layout() {
+  const w = scroll.clientWidth;
+  // The spacer sits below the canvas, so it alone sets the scroll width.
+  $("spacer").style.width = duration() * pps + "px";
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = w * dpr; canvas.height = height * dpr;
+  canvas.style.width = w + "px"; canvas.style.height = height + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+function vline(x, colour, dash, y0 = axisH, y1 = height, width = 1) {
+  ctx.strokeStyle = colour; ctx.lineWidth = width; ctx.setLineDash(dash); ctx.beginPath();
+  ctx.moveTo(Math.round(x) + 0.5, y0); ctx.lineTo(Math.round(x) + 0.5, y1); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+}
+function draw() {
+  const w = scroll.clientWidth, t0 = scroll.scrollLeft / pps, t1 = t0 + w / pps;
+  ctx.clearRect(0, 0, w, height);
+  ctx.font = "11px system-ui, sans-serif";
+  const step = [1, 2, 5, 10, 15, 30, 60].find(s => s * pps >= 70) || 120;
+  ctx.fillStyle = css("--muted");
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+    vline(toX(t), css("--grid"), []);
+    ctx.fillText(fmt(t).replace(/\.0$/, ""), toX(t) + 3, 13);
+  }
+  const tl = state.tl;
+  if (tl) {
+    const n = tl.colour.length, f = tl.frame;
+    const i0 = Math.max(0, Math.floor(t0 / f) - 1), i1 = Math.min(n - 1, Math.ceil(t1 / f) + 1);
+    // Matched marks: shade from the mark to its colour change.
+    ctx.fillStyle = css("--hit");
+    for (const m of tl.summary.Marks || []) if (m.Matched) {
+      const a = toX(Math.min(m.At, m.At + m.Offset)), b = toX(Math.max(m.At, m.At + m.Offset));
+      ctx.fillRect(a, axisH, Math.max(b - a, 2), height - axisH);
+    }
+    for (const r of rows) {
+      if (r.name === "marks") continue;
+      const span = r.h - labelH;
+      if (r.strip) for (let i = i0; i <= i1; i++) { ctx.fillStyle = r.strip(i); ctx.fillRect(toX(i * f), r.y, f * pps + 1, r.h); }
+      for (const tk of r.ticks || []) {
+        const v = tl[tk.key];
+        for (let i = i0; i <= i1; i++) if (v[i] > 0) vline(toX((i + 1) * f), css(tk.colour), [], r.y + r.h - v[i] * span, r.y + r.h);
+      }
+      for (const ln of r.lines || []) {
+        const v = tl[ln.key], lo = ln.min || 0, hi = ln.max || 1;
+        ctx.strokeStyle = css(ln.colour || "--line"); ctx.lineWidth = 1.25; ctx.beginPath();
+        for (let i = i0; i <= i1; i++) {
+          const x = toX((i + 1) * f), y = r.y + r.h - Math.max(0, Math.min(1, (v[i] - lo) / (hi - lo))) * span;
+          i === i0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.stroke(); ctx.lineWidth = 1;
+      }
+      if (r.rule) {
+        const y = Math.round(r.y + r.h - Math.min(1, r.rule()) * span) + 0.5;
+        ctx.strokeStyle = css("--muted"); ctx.setLineDash([4, 4]); ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); ctx.setLineDash([]);
+      }
+      ctx.fillStyle = css("--muted"); ctx.fillText(r.name, 4, r.y + 11);
+    }
+    for (const t of tl.changes) if (t >= t0 - 1 && t <= t1 + 1) vline(toX(t), css("--change"), []);
+    // Detected drops: a triangle over the light row, in another colour if false.
+    const falses = new Set(tl.summary.FalseDrops || []);
+    for (const t of tl.summary.Drops || []) {
+      if (t < t0 - 1 || t > t1 + 1) continue;
+      const x = toX(t), y = rows[1].y;
+      ctx.fillStyle = css(falses.has(t) ? "--false" : "--drop");
+      ctx.beginPath(); ctx.moveTo(x - 6, y - 9); ctx.lineTo(x + 6, y - 9); ctx.lineTo(x, y - 1); ctx.closePath(); ctx.fill();
+    }
+  }
+  state.marks.forEach((m, i) => {
+    if (m.t < t0 - 5 || m.t > t1 + 1) return;
+    const sel = i === state.selected;
+    vline(toX(m.t), css("--mark"), sel ? [] : [5, 3], rows[0].y, height, sel ? 2 : 1);
+    ctx.fillStyle = css("--mark"); ctx.font = (sel ? "600 " : "") + "11px system-ui, sans-serif";
+    ctx.fillText(m.label, toX(m.t) + 4, rows[0].y + 14);
+    ctx.font = "11px system-ui, sans-serif";
+  });
+  vline(toX(audio.currentTime), css("--playhead"), [], axisH, height, 2);
+  ctx.fillStyle = css("--muted"); ctx.fillText("marks", 4, rows[0].y + 14);
+  $("time").textContent = `${fmt(audio.currentTime)} / ${fmt(duration())}`;
+}
+
+// ---- Interaction -------------------------------------------------------
+function markAt(x, y) {
+  if (y > rows[0].y + rows[0].h) return -1;
+  let best = -1, bestD = 8;
+  state.marks.forEach((m, i) => { const d = Math.abs(toX(m.t) - x); if (d < bestD) { best = i; bestD = d; } });
+  return best;
+}
+let drag = null;
+canvas.addEventListener("mousedown", e => {
+  const i = markAt(e.offsetX, e.offsetY);
+  if (i >= 0) { state.selected = i; drag = { i, moved: false }; draw(); return; }
+  state.selected = -1;
+  audio.currentTime = Math.max(0, Math.min(duration(), toT(e.offsetX)));
+  draw();
+});
+canvas.addEventListener("mousemove", e => {
+  if (drag) { state.marks[drag.i].t = Math.max(0, Math.min(duration(), Math.round(toT(e.offsetX) * 1000) / 1000)); drag.moved = true; draw(); return; }
+  const tl = state.tl; if (!tl) return;
+  const t = toT(e.offsetX), i = Math.max(0, Math.min(tl.colour.length - 1, Math.floor(t / tl.frame)));
+  const beat = tl.beat[i] > 0 ? ` · kick ${tl.beat[i].toFixed(2)}` : "";
+  const clock = tl.tempo[i] > 0 ? ` · ${tl.tempo[i]} bpm, beat ${tl.inPhrase[i] + 1}/${state.settings.phrase_beats}` : " · beat clock stopped";
+  $("readout").textContent = `${fmt(t)} · light ${tl.colour[i]} at ${tl.bright[i]}% · energy ${tl.energy[i].toFixed(2)} · harmony ${pm(tl.harmony[i])} · melody ${pm(tl.melody[i])}${beat}${clock}`;
+});
+window.addEventListener("mouseup", () => { if (drag && drag.moved) marksChanged(); drag = null; });
+
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.metaKey || e.ctrlKey || e.altKey) return;
+  const step = e.shiftKey ? 5 : 1;
+  switch (e.key) {
+    case " ": e.preventDefault(); togglePlay(); break;
+    case "d": addMark(state.dropLabel); break;
+    case "m": addMark("mark"); break;
+    case "ArrowLeft": e.preventDefault(); audio.currentTime = Math.max(0, audio.currentTime - step); draw(); break;
+    case "ArrowRight": e.preventDefault(); audio.currentTime = Math.min(duration(), audio.currentTime + step); draw(); break;
+    case "Backspace": case "Delete":
+      if (state.selected >= 0) { e.preventDefault(); state.marks.splice(state.selected, 1); state.selected = -1; marksChanged(); }
+      break;
+    case "+": case "=": zoom(1.6); break;
+    case "-": zoom(1 / 1.6); break;
+  }
+});
+function togglePlay() { if (!state.song) return; audio.paused ? audio.play() : audio.pause(); }
+$("play").onclick = togglePlay;
+audio.addEventListener("play", () => { $("play").textContent = "Pause"; tick(); });
+audio.addEventListener("pause", () => { $("play").textContent = "Play"; draw(); });
+function tick() {
+  if (audio.paused) return;
+  if (state.follow) {
+    const x = toX(audio.currentTime), w = scroll.clientWidth;
+    if (x > w * 0.8 || x < 0) scroll.scrollLeft = audio.currentTime * pps - w * 0.2;
+  }
+  draw(); requestAnimationFrame(tick);
+}
+function zoom(factor) {
+  const centre = toT(scroll.clientWidth / 2);
+  pps = Math.min(800, Math.max(scroll.clientWidth / duration(), pps * factor));
+  layout(); scroll.scrollLeft = centre * pps - scroll.clientWidth / 2; draw();
+}
+$("zoomIn").onclick = () => zoom(1.6);
+$("zoomOut").onclick = () => zoom(1 / 1.6);
+$("fit").onclick = () => { pps = scroll.clientWidth / duration(); layout(); };
+$("follow").onclick = () => { state.follow = !state.follow; $("follow").textContent = "Follow: " + (state.follow ? "on" : "off"); };
+scroll.addEventListener("scroll", draw, { passive: true });
+window.addEventListener("resize", layout);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+
+// ---- Light -------------------------------------------------------------
+const lightActive = () => state.stripConnected && state.lightOn && state.song;
+const playBody = () => ({ song: state.song.name, t: audio.currentTime, offset_ms: Number($("offset").value) || 0, settings: state.settings });
+function stripPlay() { if (lightActive()) api("POST", "/api/strip/play", playBody()).catch(e => setStatus("Light: " + e.message)); }
+function stripPause() { if (state.stripConnected) api("POST", "/api/strip/pause").catch(() => {}); }
+function renderLight() {
+  const b = $("light");
+  b.disabled = !state.stripConnected;
+  b.textContent = !state.stripConnected ? "Light: not connected" : state.lightOn ? "Light: on" : "Light: off";
+}
+async function pollStrip() {
+  try {
+    const st = await api("GET", "/api/strip");
+    if (st.connected && !state.stripConnected && !audio.paused) { state.stripConnected = true; stripPlay(); }
+    state.stripConnected = st.connected; renderLight();
+  } catch (e) { /* the server went away; the next poll will tell */ }
+}
+$("light").onclick = () => { state.lightOn = !state.lightOn; renderLight(); state.lightOn && !audio.paused ? stripPlay() : stripPause(); };
+try { $("offset").value = localStorage.getItem("lightOffset") || "0"; } catch (e) {}
+$("offset").addEventListener("change", () => { try { localStorage.setItem("lightOffset", $("offset").value); } catch (e) {} if (!audio.paused) stripPlay(); });
+audio.addEventListener("play", stripPlay);
+audio.addEventListener("pause", stripPause);
+audio.addEventListener("seeked", () => { if (!audio.paused) stripPlay(); });
+setInterval(() => { if (!audio.paused && lightActive()) api("POST", "/api/strip/sync", playBody()).catch(() => {}); }, 1000);
+setInterval(pollStrip, 2000);
+
+// ---- Start -------------------------------------------------------------
+(async () => {
+  try {
+    const st = await api("GET", "/api/state");
+    Object.assign(state, { params: st.params, defaults: st.defaults, saved: st.saved, settings: { ...st.saved }, songs: st.songs, tuningPath: st.tuningPath, dropLabel: st.dropLabel });
+    $("dropsHead").title = `"${st.dropLabel}" marks with a detected drop from ${st.dropWindow[0]} s before to ${st.dropWindow[1]} s after`;
+    renderParams(); renderSongs(); layout(); pollStrip();
+    await selectSong(state.songs[0]);
+    await scoreAll(true);
+  } catch (e) { setStatus("Failed to load: " + e.message); }
+})();
+</script>
+</body>
+</html>
