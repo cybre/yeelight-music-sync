@@ -42,7 +42,7 @@ func main() {
 		addr       = flag.String("addr", "127.0.0.1:8765", "address the workbench listens on")
 		tuningPath = flag.String("tuning", "tuning.json", "tuning file to replay with (defaults if missing); the workbench saves to it")
 		useStrip   = flag.Bool("strip", false, "with --serve: show the replay on the light while a song plays")
-		bulbAddr   = flag.String("bulb", "", "with --strip: the light's address (ip[:port]); otherwise the first one discovered")
+		bulbAddr   = flag.String("bulb", "", "with --strip: the light's address (ip[:port]), or on Linux its hardware address (aa:bb:cc:dd:ee:ff); otherwise the first one discovered")
 	)
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()

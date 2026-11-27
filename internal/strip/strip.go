@@ -171,7 +171,7 @@ func Sleep(ctx context.Context, d time.Duration) bool {
 }
 
 // Resolve finds the bulbs to choose from: the one at addr if given
-// ("ip[:port]"), otherwise those that answer discovery.
+// ("ip[:port]" or a hardware address), otherwise those that answer discovery.
 func Resolve(ctx context.Context, addr string) ([]*yeelight.Bulb, error) {
 	if addr != "" {
 		bulb, err := yeelight.NewBulbFromAddress(addr)

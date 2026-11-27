@@ -1,6 +1,7 @@
 package yeelight
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -11,9 +12,12 @@ import (
 // get_prop results and by "props" notifications from the reader goroutine, and
 // read from other goroutines, so every mutable field is guarded by mu.
 type bulbInfo struct {
-	addr netip.AddrPort // immutable
+	// mac, if set, is the light's hardware address (immutable): it is
+	// looked up by it, and addr follows it wherever the router puts it.
+	mac net.HardwareAddr
 
 	mu              sync.RWMutex
+	addr            netip.AddrPort // invalid until a light known by mac is first found
 	id              string
 	model           string
 	firmwareVersion string
@@ -22,7 +26,18 @@ type bulbInfo struct {
 	name            string
 }
 
-func (bi *bulbInfo) Addr() netip.AddrPort { return bi.addr }
+// Addr is where the light was last reached (or discovered, or given).
+func (bi *bulbInfo) Addr() netip.AddrPort {
+	bi.mu.RLock()
+	defer bi.mu.RUnlock()
+	return bi.addr
+}
+
+func (bi *bulbInfo) setAddr(addr netip.AddrPort) {
+	bi.mu.Lock()
+	defer bi.mu.Unlock()
+	bi.addr = addr
+}
 
 func (bi *bulbInfo) ID() string {
 	bi.mu.RLock()

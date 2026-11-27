@@ -44,7 +44,7 @@ go build -o yeelight-controller ./cmd/controller
 
 | Flag | Description |
 | ---- | ----------- |
-| `--bulb` | Bulb address; skips discovery |
+| `--bulb` | Bulb address (`ip[:port]`), or on Linux its hardware address (`aa:bb:cc:dd:ee:ff`) to find it wherever the router puts it; skips discovery |
 | `--device` | Audio input index |
 | `--softness` | How gently the brightness moves: at `0` flashes snap, at `1` they swell and fade. Default `0` |
 | `--glide` | How gently the colour moves: at `0` colours cut, at `1` they drift. Default `0.1` |
@@ -118,6 +118,7 @@ Replays run the whole pipeline from the audio, so they reflect any change to the
 - **No devices discovered** - Ensure PortAudio is installed and your user has permission to access the audio subsystem.
 - **Capturing system audio on macOS** - Install a loopback driver such as [BlackHole](https://existential.audio/blackhole/), create a Multi-Output Device in Audio MIDI Setup with your speakers and BlackHole, set it as the system output, and pick `BlackHole 2ch` as the controller's input.
 - **Bulb not found** - Enable "LAN Control" for the light in the Yeelight app, and keep it on the same network segment. On macOS, the terminal app needs Local Network access (System Settings → Privacy & Security → Local Network). Discovery can still miss a bulb occasionally; run it again or pass `--bulb <ip>`.
+- **Bulb found once, then not after a power cut** - The router may have given it another IP address. Pass its hardware (MAC) address instead, `--bulb aa:bb:cc:dd:ee:ff` (Linux only, such as a Raspberry Pi): the controller looks it up on the local network when it connects, and again whenever the light stops answering where it was. The address is on the light's page in the router, or in `arp -an` while you know its IP.
 - **Music mode times out** - The bulb connects back to the controller over TCP, so a firewall must allow incoming connections.
 - **Flashes stop or lag for a few seconds** - Usually a weak Wi-Fi link to the bulb; moving the bulb or the router closer helps, and the controller recovers on its own. In the `--debug` log, a high `rtt_ms` or a climbing `held` count means the link is slow, and `strip not answering` means the bulb itself stopped responding.
 - **Too sudden or too soft** - Raise `--softness` to make flashes swell and fade, and `--glide` to make colours drift.

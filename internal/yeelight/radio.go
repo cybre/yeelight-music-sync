@@ -11,9 +11,10 @@ const (
 	// radioWakeInterval is how often a filler packet goes to the bulb while
 	// it is in music mode.
 	radioWakeInterval = 20 * time.Millisecond
-	// radioWakePort is where the filler goes: the discard port, where the
-	// bulb has nothing listening, so the packet costs it next to nothing.
-	radioWakePort = 9
+	// discardPort is where packets sent only to be sent go (the filler, and
+	// the sweep in locate.go): a device has nothing listening there, so the
+	// packet costs it next to nothing.
+	discardPort = 9
 )
 
 // keepRadioAwake sends a one-byte UDP packet to addr every interval until ctx

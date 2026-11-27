@@ -29,6 +29,7 @@ var trackedProps = []string{"power", "name"}
 type Bulb struct {
 	*bulbInfo
 	timeout time.Duration
+	locator *locator // finds a light known by its hardware address
 
 	conn       net.Conn
 	readerDone chan struct{}
@@ -40,19 +41,19 @@ type Bulb struct {
 }
 
 func newBulb(info *bulbInfo) *Bulb {
-	return &Bulb{bulbInfo: info, timeout: commandTimeout}
+	return &Bulb{bulbInfo: info, timeout: commandTimeout, locator: newLocator()}
 }
 
-// Connect opens the control connection and reads the bulb's current state.
+// Connect opens the control connection and reads the bulb's current state. A
+// bulb given by its hardware address is looked up first (see dial).
 func (b *Bulb) Connect(ctx context.Context) error {
 	if b.conn != nil {
 		return eris.New("bulb is already connected")
 	}
 
-	dialer := net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", b.Addr().String())
+	conn, err := b.dial(ctx)
 	if err != nil {
-		return eris.Wrapf(err, "connect to bulb %s", b.Addr())
+		return err
 	}
 
 	b.conn = conn
@@ -69,6 +70,49 @@ func (b *Bulb) Connect(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// dial opens a TCP connection to the light's control port. A light known by
+// its hardware address is tried where it was last reached, and looked up
+// again (see locator) if it isn't known there yet, doesn't answer, or another
+// device now has that address: the router may have moved it.
+func (b *Bulb) dial(ctx context.Context) (net.Conn, error) {
+	addr := b.Addr()
+	if b.mac == nil {
+		return dialBulb(ctx, addr)
+	}
+
+	port := uint16(defaultBulbPort)
+	if addr.IsValid() {
+		port = addr.Port()
+		conn, err := dialBulb(ctx, addr)
+		if ctx.Err() != nil {
+			return conn, err
+		}
+		if err == nil {
+			if !b.locator.heldByAnother(addr.Addr(), b.mac) {
+				return conn, nil
+			}
+			_ = conn.Close() // another device has the light's old address
+		}
+	}
+
+	conn, found, err := b.locator.locate(ctx, b.mac, port)
+	if err != nil {
+		return nil, eris.Wrapf(err, "find bulb %s", b.mac)
+	}
+	if found != addr.Addr() {
+		addr = netip.AddrPortFrom(found, port)
+		b.setAddr(addr)
+		slog.Info("found the bulb by its hardware address", slog.String("mac", b.mac.String()), slog.String("addr", addr.String()))
+	}
+	return conn, nil
+}
+
+func dialBulb(ctx context.Context, addr netip.AddrPort) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: dialTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr.String())
+	return conn, eris.Wrapf(err, "connect to bulb %s", addr)
 }
 
 // Disconnect closes the control connection and waits for the reader to stop.
@@ -185,7 +229,7 @@ func (b *Bulb) EnableMusicMode(ctx context.Context, fn func(context.Context, *Mu
 	// commands arrive when they are sent (see keepRadioAwake).
 	awake, stopAwake := context.WithCancel(ctx)
 	defer stopAwake()
-	go keepRadioAwake(awake, netip.AddrPortFrom(b.Addr().Addr(), radioWakePort), radioWakeInterval)
+	go keepRadioAwake(awake, netip.AddrPortFrom(b.Addr().Addr(), discardPort), radioWakeInterval)
 
 	return fn(ctx, newMusicModeBulb(conn, b.musicColorStyle()))
 }

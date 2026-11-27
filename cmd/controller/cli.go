@@ -55,7 +55,7 @@ func parseFlags(fs *flag.FlagSet, args []string) (runtimeOptions, error) {
 	cfg := runtimeOptions{overrides: map[string]float64{}}
 	var latencyMs int
 
-	fs.StringVar(&cfg.bulbAddr, "bulb", "", "yeelight bulb address (ip[:port], default port 55443)")
+	fs.StringVar(&cfg.bulbAddr, "bulb", "", "yeelight bulb address (ip[:port], default port 55443), or on Linux its hardware address (aa:bb:cc:dd:ee:ff) to find it wherever the router puts it")
 	fs.IntVar(&cfg.deviceIndex, "device", -1, "audio input device index (leave blank to choose interactively)")
 	fs.Float64Var(&cfg.sampleRate, "sample-rate", 0, "capture sample rate (0 = device default)")
 	fs.IntVar(&cfg.frameSize, "frame-size", 1024, "analysis frame size in samples")

@@ -58,9 +58,15 @@ const (
 	Smooth Effect = "smooth"
 )
 
-// NewBulbFromAddress creates a Bulb for a known address ("ip" or "ip:port").
-// Without discovery its supported-method list is unknown, so every method is attempted.
+// NewBulbFromAddress creates a Bulb for a known address: "ip", "ip:port", or
+// a hardware address ("aa:bb:cc:dd:ee:ff"), by which it is found on the local
+// network wherever the router puts it (see Bulb.Connect; Linux only).
+// Without discovery its supported-method list is unknown, so every method is
+// attempted.
 func NewBulbFromAddress(address string) (*Bulb, error) {
+	if mac, err := net.ParseMAC(address); err == nil && len(mac) == 6 {
+		return newBulb(&bulbInfo{mac: mac}), nil
+	}
 	if _, _, err := net.SplitHostPort(address); err != nil {
 		address = net.JoinHostPort(address, strconv.Itoa(defaultBulbPort))
 	}
